@@ -59,7 +59,7 @@ jobs:
           bash scripts/check.sh portable
           bash scripts/check.sh desktop
           bash scripts/check.sh ui
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: {name: ui-previews, path: 'build/ui-*.png'}
   android:
@@ -132,7 +132,7 @@ jobs:
           arch: x86_64
           profile: pixel_6
           script: scripts/test-android.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: android-native-check
@@ -145,7 +145,7 @@ jobs:
           vpn_version="$(python3 scripts/package_version.py)"
           if [[ "$LINEVPN_ANDROID_TEST_ONLY" != 1 ]]; then python3 scripts/verify_android_update.py apps/android/app/build/outputs/apk/debug/app-debug.apk; fi
           cp apps/android/app/build/outputs/apk/debug/app-debug.apk "build/installers/Сеть-$vpn_version-android-preview.apk"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-android
           path: build/installers/*.apk
@@ -173,7 +173,7 @@ jobs:
       - run: ./scripts/package-windows.ps1
       - name: Verify service stop, crash and uninstall network recovery
         run: ./scripts/test-windows.ps1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: windows-native-check
@@ -185,7 +185,7 @@ jobs:
             build/windows-installer-errors.txt
             build/windows-shortcut.lnk
             build/windows-clean-gui.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: installer-windows
           path: build/*.msi
@@ -215,7 +215,7 @@ jobs:
       - name: Verify service lifecycle and network recovery on matching host architecture
         if: (matrix.arch == 'arm64' && runner.arch == 'ARM64') || (matrix.arch == 'amd64' && runner.arch == 'X64')
         run: scripts/test-macos.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: macos-native-check-${{ matrix.arch }}
@@ -228,7 +228,7 @@ jobs:
             build/macos-package.log
             build/macos-network.log
             build/macos-clean-install.log
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.arch == 'arm64'
         with:
           name: installer-macos
