@@ -14,7 +14,7 @@ DNS, обновление REALITY-профиля и IPv6 egress:
 
 ## Подготовка локальных проверок
 
-Нужны Go 1.27.4, Node 24 с npm, Python 3.12+, Bash, Git и OpenSSH client.
+Нужны Go 1.27.5, Node 24 с npm, Python 3.12+, Bash, Git и OpenSSH client.
 Проверки выполняют локальные fixtures и не требуют VPS, паролей или ключей подписи.
 
 ```sh

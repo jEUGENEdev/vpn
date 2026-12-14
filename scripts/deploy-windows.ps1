@@ -35,7 +35,7 @@ function Prepare-ServerBinaries {
         }
         return
     }
-    if (-not (Get-Command go -ErrorAction SilentlyContinue)) { throw 'Install Go 1.27.4 locally, or set LINEVPN_SERVER_BUILD_DIR to extracted CI build files.' }
+    if (-not (Get-Command go -ErrorAction SilentlyContinue)) { throw 'Install Go 1.27.5 locally, or set LINEVPN_SERVER_BUILD_DIR to extracted CI build files.' }
     $saved = @($env:CGO_ENABLED,$env:GOOS,$env:GOARCH)
     Push-Location $LineVpnRoot
     try {
