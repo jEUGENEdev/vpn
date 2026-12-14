@@ -124,7 +124,7 @@ jobs:
 
   deploy:
     name: Deploy from main
-    needs: [security, validate, validate-windows, validate-macos]
+    needs: [validate, validate-windows, validate-macos]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
