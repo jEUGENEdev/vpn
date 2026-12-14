@@ -3,6 +3,11 @@ name: Security checks
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      reason:
+        description: 'Why run manually?'
+        required: false
+        default: 'manual run'
 
 permissions:
   contents: read
