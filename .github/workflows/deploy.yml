@@ -97,7 +97,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: '1.27.4', cache: true}
+        with: {go-version: '1.27.5', cache: true}
       - name: Check PowerShell and source packaging
         shell: powershell
         run: ./scripts/test-deploy-windows.ps1
@@ -140,7 +140,7 @@ jobs:
           VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
         run: python3 scripts/deploy-actions.py
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: '1.27.4', cache: true}
+        with: {go-version: '1.27.5', cache: true}
       - name: Test server and transport
         run: go test -race ./internal/policy ./internal/secure ./internal/server ./internal/transport
       - name: Build server on the runner

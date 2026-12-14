@@ -14,7 +14,7 @@
 
 ## Разработка
 
-Go 1.27.4, Node 24, Java 17, Android SDK 35 / NDK 28.0.13004108 / Gradle 8.11.1. Мобильный клиент использует Android 10+.
+Go 1.27.5, Node 24, Java 17, Android SDK 35 / NDK 28.0.13004108 / Gradle 8.11.1. Мобильный клиент использует Android 10+.
 
 ```bash
 go test -race -tags with_gvisor ./...

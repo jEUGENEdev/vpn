@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const {createRequire} = require('node:module');
 const {spawnSync} = require('node:child_process');
+const test = require('node:test');
 const root = path.resolve(__dirname, '..');
 const desktopRequire = createRequire(path.join(root, 'apps/desktop/package.json'));
 const builderRequire = createRequire(desktopRequire.resolve('app-builder-lib/package.json'));
@@ -38,7 +39,7 @@ console.log('PASS: bounded glob compilation and Electron payload filtering');
 
 // The renderer must actually ship with the app: it no longer loads code from
 // the service's loopback port. Exercise the builder's real cross-directory copy.
-(async () => {
+test('copy and archive the desktop renderer', async () => {
   const fs = require('node:fs');
   const {getFileMatchers, copyFiles} = desktopRequire('app-builder-lib/out/fileMatcher');
   const destination = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'set-payload-'));
@@ -59,5 +60,18 @@ console.log('PASS: bounded glob compilation and Electron payload filtering');
     }
     assert.ok(!fs.existsSync(path.join(destination, 'node_modules')));
     console.log('PASS: Electron payload contains the installed renderer, control bridge and icons');
+
+    // Cover the directory-based ASAR API and the builder's tar API.
+    const asar = builderRequire('@electron/asar');
+    const tar = builderRequire('tar');
+    const archive = path.join(destination, 'ui.asar');
+    await asar.createPackage(path.join(destination, 'ui'), archive);
+    const bundle = path.join(destination, 'ui.tar.gz');
+    await tar.create({file: bundle, cwd: destination, gzip: true}, ['ui.asar']);
+    const extracted = fs.mkdtempSync(path.join(destination, 'extracted-'));
+    await tar.extract({file: bundle, cwd: extracted});
+    assert.deepEqual(asar.extractFile(path.join(extracted, 'ui.asar'), 'index.html'),
+      fs.readFileSync(path.join(destination, 'ui', 'index.html')));
+    console.log('PASS: the Electron renderer survives ASAR and tar round trips');
   } finally { fs.rmSync(destination, {recursive: true, force: true}); }
-})().catch(error => {console.error(error); process.exitCode = 1;});
+});

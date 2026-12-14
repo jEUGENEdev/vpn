@@ -1,6 +1,6 @@
 module github.com/jEUGENEdev/vpn
 
-go 1.27
+go 1.27.5
 
 require (
 	github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e
@@ -12,9 +12,9 @@ require (
 	// Release v26.11.9 (676eaf66f8f0); upstream v26 tag lacks a /v26 module path.
 	github.com/xtls/xray-core v1.260327.1-0.20261109052709-676eaf66f8f0
 	go.etcd.io/bbolt v1.5.0
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/mobile v0.0.0-20261011034528-197770444867
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/protobuf v1.36.12
 )
