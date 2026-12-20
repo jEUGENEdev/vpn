@@ -23,6 +23,7 @@ const maxPending = 16
 
 var actions = map[string]string{
 	"settings-session": "Разрешить управление настройками VPN",
+	"logout":           "Выйти и удалить профиль и ключи с этого устройства",
 	"bootstrap":        "Изменить сервер VPN", "login": "Войти в аккаунт", "register": "Создать аккаунт", "pair/claim": "Привязать устройство",
 	"rules": "Изменить разрешение адреса", "dismiss": "Изменить прямой маршрут", "pair": "Создать код привязки", "revoke": "Отозвать устройство",
 	"applications": "Изменить разрешение приложения", "vpn": "Переключить VPN", "traffic-mode": "Изменить режим трафика", "access-key/rotate": "Заменить ключ аккаунта",
@@ -223,6 +224,12 @@ func (b *Bridge) Privileged() http.Handler {
 		b.mu.Lock()
 		t.Status = out.Code
 		t.Result = append([]byte(nil), result...)
+		if t.Action == "logout" && t.Status == http.StatusOK {
+			// Old proposals can contain login secrets and one-time keys.
+			// Only the logout receipt may outlive the previous profile.
+			clear(b.pending)
+			b.pending[id] = t
+		}
 		b.mu.Unlock()
 		// Never reveal registration keys/results to the helper or its command output.
 		reply(w, 200, map[string]bool{"ok": true})

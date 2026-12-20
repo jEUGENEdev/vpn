@@ -42,6 +42,11 @@ func Description(action string, raw json.RawMessage, server string, application 
 		lines = append(lines, "Новый сервер: "+clean(u.Host))
 	case "login", "pair/claim":
 		lines = append(lines, "Разрешить вход/привязку этого компьютера с введённым секретом.")
+	case "logout":
+		if data["confirm"] != true {
+			return "", errors.New("logout confirmation required")
+		}
+		lines = append(lines, "Локальные правила будут удалены. Аккаунт, правила на сервере и другие устройства сохранятся.")
 	case "register":
 		lines = append(lines, "Имя аккаунта: "+clean(fmt.Sprint(data["login"])))
 	case "applications":

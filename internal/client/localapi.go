@@ -62,7 +62,7 @@ func (c *Client) Handler(token string, static http.Handler) http.Handler {
 			if e = json.Unmarshal(raw, &info); e == nil {
 				out, e = c.addDesktopApplication(info)
 			}
-		case "rules", "dismiss", "pair", "revoke", "applications", "vpn", "traffic-mode", "access-key/rotate":
+		case "logout", "rules", "dismiss", "pair", "revoke", "applications", "vpn", "traffic-mode", "access-key/rotate":
 			out, e = c.Action(r.Context(), action, data)
 		default:
 			e = errors.New("unknown action")

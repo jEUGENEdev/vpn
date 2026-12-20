@@ -29,6 +29,18 @@ type Center struct {
 }
 
 func New() *Center { return &Center{last: map[string]time.Time{}, failures: map[string][]time.Time{}} }
+
+// Reset forgets account activity without reusing IDs seen by native listeners.
+func (c *Center) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.last)
+	clear(c.failures)
+	c.items = nil
+	c.outage = false
+	c.globalSuggestion = time.Time{}
+}
+
 func (c *Center) add(now time.Time, kind, key, title, msg, target string, source model.ApplicationInfo, cooldown time.Duration) bool {
 	if at, ok := c.last[key]; ok && now.Sub(at) < cooldown {
 		return false

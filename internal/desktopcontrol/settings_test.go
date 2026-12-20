@@ -60,7 +60,7 @@ func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
 			t.Fatal("grant rejected", action)
 		}
 	}
-	for _, action := range []string{"bootstrap", "login", "register", "pair/claim", "access-key/rotate", "pair", "revoke", "settings-session", "../vpn"} {
+	for _, action := range []string{"bootstrap", "login", "logout", "register", "pair/claim", "access-key/rotate", "pair", "revoke", "settings-session", "../vpn"} {
 		if doRequest(h, "POST", settingsPrefix+action, token, "{}").Code != 403 {
 			t.Fatal("grant authorized account or unknown command", action)
 		}

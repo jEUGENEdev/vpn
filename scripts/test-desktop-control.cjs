@@ -46,7 +46,9 @@ async function testInstallerDelegation(platform) {
   fetchImpl:async(url,opts)=>{
    switch(new URL(url).pathname){
     case '/local/control/request':
-     action=JSON.parse(opts.body).action;return response({id,receipt});
+     action=JSON.parse(opts.body).action;
+     if(action==='logout')assert.deepEqual(JSON.parse(opts.body).data,{confirm:true});
+     return response({id,receipt});
     case '/local/control/confirm':
      assert.equal(opts.headers.Authorization,'Bearer '+operator);
      assert.deepEqual(JSON.parse(opts.body),{id,receipt});
@@ -60,8 +62,11 @@ async function testInstallerDelegation(platform) {
   }});
  await api('rules',{action:'approve',target:'example.com'});await api('dismiss',{target:'example.net'});
  await api('login',{access_key:'test-only'});
+ assert.deepEqual(await api('logout',{confirm:true}),{saved:true});
+ await api('dismiss',{target:'example.org'});
  denied=true;await assert.rejects(()=>api('revoke',{id:'other'}),/Отменено/);
- assert.deepEqual(approvals,['settings-session','login','revoke']);
+ await assert.rejects(()=>api('logout',{confirm:true}),/Отменено/);
+ assert.deepEqual(approvals,['settings-session','login','logout','settings-session','revoke','logout']);
 }
 
 async function testSettingsSession(platform) {
@@ -120,6 +125,8 @@ async function testSettingsSession(platform) {
  await assert.rejects(()=>api('../vpn',{}),/Неверная команда/);
  await api('access-key/rotate',{current_key:'fixture-secret'});
  assert.equal(staged.at(-1),'access-key/rotate','settings grant used for account keys');
+ await api('logout',{confirm:true});
+ assert.equal(staged.at(-1),'logout','settings grant used for logout');
  for(const {args} of commands)for(const secret of ['read-only',receipt,grant,'fixture-secret','trusted'])assert.ok(!args.join(' ').includes(secret),'secret or policy in command line');
  denyGrant=true;await assert.rejects(()=>api('rules',{action:'approve',target:'example.com'}));
  denyGrant=false;await api('rules',{action:'approve',target:'example.com'});

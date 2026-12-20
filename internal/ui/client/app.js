@@ -16,7 +16,13 @@ $('theme').onclick=()=>{theme=theme==='dark'?'light':'dark';applyTheme();localSt
 
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6500)}
 async function api(path,data){if(window.linevpn?.request)return window.linevpn.request(path,data);const res=await fetch('/local/'+path,{method:data===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:data===undefined?undefined:JSON.stringify(data)});const out=await res.json();if(!res.ok)throw Error(out.error||'Ошибка запроса');return out}
-async function act(path,data){try{const out=await api(path,data);await update();return out}catch(e){toast(e.message);throw e}}
+let pendingActions=0;
+async function act(path,data){
+  pendingActions++;
+  try{const out=await api(path,data);await update();return out}
+  catch(e){toast(e.message);throw e}
+  finally{pendingActions--}
+}
 function element(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function button(text,cls,fn,isDisabled=()=>false){
   const b=element('button',text,cls);
@@ -96,7 +102,27 @@ $('other-route-tag').textContent=off?'Напрямую':state.traffic_mode==='al
 renderPolicySync();renderTraffic();renderStableRules();renderStableDevices();
 renderActivity();
 for(const e of state.events||[]){if(Number(e.id)<=Number(lastEvent||0))continue;if(window.linevpn)window.linevpn.notify(e);lastEvent=e.id}}
-async function update(){const sequence=++updateSequence;try{const fresh=await api('state');if(sequence!==updateSequence)return;state=fresh;render()}catch(e){if(powerBusy||state.power_transition)return;$('vpn-toggle').disabled=true;$('traffic-mode').disabled=true;$('status-badge').dataset.status='warning';$('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';$('hero-description').textContent='Состояние службы неизвестно. Не отключайте системную защиту: дождитесь перезапуска службы или явно выключите VPN.'}}
+function resetProfileUI(){
+  // Reload drops cached rows, closures, codes and searches. Android keeps the
+  // local service token in sessionStorage so it can still import a profile.
+  for(const field of document.querySelectorAll('input'))field.value='';
+  location.reload();
+}
+async function update(){
+  const sequence=++updateSequence;
+  try{
+    const fresh=await api('state');
+    if(sequence!==updateSequence)return;
+    // The logout response may have been lost after the service committed.
+    if((state.server||state.account_id)&&fresh.server===''&&fresh.account_id==='')return resetProfileUI();
+    state=fresh;render();
+  }catch(e){
+    if(powerBusy||state.power_transition)return;
+    $('vpn-toggle').disabled=true;$('traffic-mode').disabled=true;
+    $('status-badge').dataset.status='warning';$('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';
+    $('hero-description').textContent='Состояние службы неизвестно. Не отключайте системную защиту: дождитесь перезапуска службы или явно выключите VPN.';
+  }
+}
 function authMode(m){
   mode=m;resetDeviceChoice();renderDeviceIdentity();
   ['login','register','pair'].forEach(x=>{$('tab-'+x).classList.toggle('selected',x===m);$('tab-'+x).setAttribute('aria-pressed',String(x===m))});
@@ -148,6 +174,8 @@ $('rotate-access-key').onclick=async()=>{
 };
 function renderPower(){
   const enabled=state.vpn_enabled!==false, pending=powerBusy||state.power_transition;
+  $('setup-logout').hidden=!state.server&&!state.account_id;
+  $('setup-logout').disabled=$('logout').disabled=!!pending||trafficBusy;
   $('vpn-toggle').textContent=pending?'Переключаем…':!enabled&&state.power_error?'Повторить выключение':enabled?'Выключить VPN':'Включить VPN';
   $('vpn-toggle').disabled=!!pending||trafficBusy;$('vpn-toggle').setAttribute('aria-pressed',String(enabled));
   $('vpn-mode-note').hidden=false;
@@ -205,20 +233,44 @@ function prepareAndroidVPN(){
     try{window.LineBridge.prepareVPN(id)}catch(e){finish(false,e.message)}
   });
 }
+async function changePower(enabled){
+  if(enabled)await prepareAndroidVPN();
+  const out=await api('vpn',{enabled,confirm:!enabled});
+  ++updateSequence;state=out;render();
+  if(out.power_transition)await waitForPower(enabled);
+  if(state.power_error)throw Error(state.power_error);
+  if(state.status==='system_blocked')throw Error('Android блокирует интернет. Отключите блокировку без VPN в настройках.');
+  if(state.vpn_enabled!==enabled)throw Error('Служба не подтвердила состояние VPN.');
+}
 $('vpn-toggle').onclick=async()=>{
   if(powerBusy||trafficBusy||state.power_transition)return;
   const enabled=state.vpn_enabled===false&&!state.power_error;
   if(!enabled&&!await confirmChange('Выключить VPN?','Весь трафик этого устройства, включая разрешённые адреса и доверенные приложения, будет идти напрямую. Правила сохранятся.'))return;
   ++updateSequence;powerBusy=true;render();
   try{
-    if(enabled)await prepareAndroidVPN();
-    const out=await api('vpn',{enabled,confirm:!enabled});
-    ++updateSequence;state=out;render();
-    if(out.power_transition)await waitForPower(enabled);
-    if(state.power_error)throw Error(state.power_error);
-    if(state.status==='system_blocked')throw Error('Android блокирует интернет. Отключите блокировку без VPN в настройках.');
+    await changePower(enabled);
     toast(enabled?'VPN включён. Проверяем соединение.':'VPN выключен. Все соединения идут напрямую.');
   }catch(e){toast(e.message);await update()}finally{powerBusy=false;render()}
+};
+$('logout').onclick=$('setup-logout').onclick=async()=>{
+  if(powerBusy||trafficBusy||state.power_transition||pendingActions)return toast('Дождитесь завершения текущего действия.');
+  const turnOff=state.vpn_enabled!==false;
+  const accepted=await confirmChange(turnOff?'Выключить VPN и выйти?':'Выйти и удалить ключ?',
+    (turnOff?'VPN выключится. Весь трафик устройства пойдёт напрямую. ':'')+
+    'С устройства удалятся профиль сервера, ключи и локальные правила. Несинхронизированные изменения будут потеряны. Аккаунт и другие устройства сохранятся. Для повторного входа нужны профиль сервера и личный ключ или код привязки.');
+  if(!accepted)return;
+  const shell=document.querySelector('.shell');
+  ++updateSequence;powerBusy=true;shell.inert=true;render();
+  try{
+    if(turnOff)await changePower(false);
+    await api('logout',{confirm:true});
+    resetProfileUI();
+  }catch(e){
+    await update();
+    shell.inert=false;powerBusy=false;render();
+    const off=turnOff&&state.vpn_enabled===false&&state.status==='disabled'&&!state.power_transition&&!state.power_error;
+    toast((off?'VPN выключен. ':'')+e.message);
+  }
 };
 $('rule-form').onsubmit=async e=>{e.preventDefault();try{await approve($('rule-input').value.trim());$('rule-input').value=''}catch(e){}};
 $('pair-device').onclick=async()=>{try{const out=await act('pair',{});$('pair-result').hidden=false;$('pair-result').textContent=out.code+' · действует 5 минут'}catch(e){}};

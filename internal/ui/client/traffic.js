@@ -120,6 +120,7 @@ function renderApplications() {
   maybePromptApplication();
 }
 function maybePromptApplication() {
+  if (powerBusy) return;
 	if ($('application-prompt').open && promptedApplication && (state.traffic_mode === 'all' || !(state.pending_applications || []).some(a => a.id === promptedApplication.id))) {
 		$('application-prompt').close('later');
 		return;

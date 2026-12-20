@@ -43,7 +43,11 @@ func doRequest(h http.Handler, method, path, token, body string) *httptest.Respo
 }
 func stage(t *testing.T, b *Bridge) map[string]string {
 	t.Helper()
-	w := doRequest(b.Public(http.NotFoundHandler()), "POST", "/local/control/request", "status-token", `{"action":"traffic-mode","data":{"mode":"all"}}`)
+	return stageCommand(t, b, `{"action":"traffic-mode","data":{"mode":"all"}}`)
+}
+func stageCommand(t *testing.T, b *Bridge, body string) map[string]string {
+	t.Helper()
+	w := doRequest(b.Public(http.NotFoundHandler()), "POST", "/local/control/request", "status-token", body)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -52,6 +56,43 @@ func stage(t *testing.T, b *Bridge) map[string]string {
 		t.Fatal("bad ticket")
 	}
 	return v
+}
+func TestLogoutRequiresConsentAndClearsPreviousTickets(t *testing.T) {
+	b, calls := makeBridge(t)
+	h := b.Public(http.NotFoundHandler())
+	if doRequest(h, "POST", "/local/control/request", "status-token", `{"action":"logout","data":{}}`).Code != 400 {
+		t.Fatal("logout without confirmation staged")
+	}
+	approve := func(ticket map[string]string, expected string, allow bool) {
+		t.Helper()
+		prompt := b.Operator("operator", func(_ context.Context, summary string) (bool, error) {
+			if !strings.Contains(summary, expected) {
+				t.Fatal("approval prompt did not describe the requested action")
+			}
+			return allow, nil
+		})
+		body, _ := json.Marshal(ticket)
+		if doRequest(prompt, "POST", "/local/control/confirm", "operator", string(body)).Code != 200 {
+			t.Fatal("approval failed")
+		}
+	}
+	result := func(ticket map[string]string) int {
+		return doRequest(h, "GET", "/local/control/result/"+ticket["id"], ticket["receipt"], "").Code
+	}
+	prior := stageCommand(t, b, `{"action":"register","data":{"login":"tester"}}`)
+	approve(prior, "Создать аккаунт", true)
+	pending := stageCommand(t, b, `{"action":"login","data":{"access_key":"fixture-only"}}`)
+	const logout = `{"action":"logout","data":{"confirm":true}}`
+	const title = "Выйти и удалить профиль и ключи с этого устройства"
+	approve(stageCommand(t, b, logout), title, false)
+	if calls.Load() != 1 || result(prior) != 200 || result(pending) != 202 {
+		t.Fatal("cancellation affected previous tickets or executed logout")
+	}
+	exit := stageCommand(t, b, logout)
+	approve(exit, title, true)
+	if calls.Load() != 2 || result(exit) != 200 || result(prior) != 404 || result(pending) != 404 {
+		t.Fatal("logout failed to isolate previous credentials and commands")
+	}
 }
 func TestPublicTokenAndReceiptNeverAuthorizeMutation(t *testing.T) {
 	b, calls := makeBridge(t)
