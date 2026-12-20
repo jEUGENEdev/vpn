@@ -62,8 +62,14 @@
 <select id="traffic-mode" aria-describedby="traffic-mode-description" disabled>
 <option value="selective">Только разрешённые приложения и адреса</option>
 <option value="all">Весь трафик через VPN</option>
+<option value="dual">Два VPN</option>
 </select>
 <p id="traffic-mode-description" class="small">В выборочном режиме каждому приложению нужно разрешение на VPN.</p>
+<p id="secondary-warning" role="alert" hidden>Не удалось запустить второй VPN. Его трафик заблокирован. Замените профиль, проверьте настройки клиента или выберите другой режим.</p>
+<div id="secondary-actions" class="row-actions" hidden>
+<button id="secondary-edit" type="button" class="secondary">Настроить второй VPN</button>
+<button id="secondary-remove" type="button" class="secondary danger" disabled>Удалить второй VPN</button>
+</div>
 </section>
 <section id="setup" class="setup card">
 <div>
@@ -230,7 +236,7 @@
 </p>
 <div id="rules-list" class="card list">
 </div>
-<p class="small">В выборочном режиме удаление адреса разрешает прямой маршрут, кроме доверенных приложений. В полном режиме все адреса остаются за VPN.</p>
+<p class="small">В выборочном режиме удаление адреса разрешает прямой маршрут, кроме доверенных приложений. В полном режиме все адреса остаются за VPN. В режиме «Два VPN» удалённые адреса переходят ко второму провайдеру, кроме трафика доверенных приложений.</p>
 </section>
 <section id="view-applications" class="view" hidden="">
 <div class="section-intro">
@@ -278,6 +284,38 @@
 </div>
 <div id="toast" role="status" class="toast" hidden="">
 </div>
+<dialog id="secondary-dialog" aria-labelledby="secondary-title" aria-describedby="secondary-scope">
+<form id="secondary-form" autocomplete="off" method="dialog">
+<h2 id="secondary-title">Добавить второй VPN</h2>
+<div class="auth-tabs" role="group" aria-label="Способ подключения второго VPN">
+<button type="button" class="selected" id="secondary-app-tab" aria-pressed="true" aria-controls="secondary-external">Другой клиент</button>
+<button type="button" id="secondary-link-tab" aria-pressed="false" aria-controls="secondary-import">Ссылка VLESS</button>
+</div>
+<div id="secondary-external">
+<p class="small">В другом клиенте выключите TUN и прямой резерв. Подключайтесь к серверу по IP. Включите SOCKS5 без пароля только на 127.0.0.1. Другие приложения на устройстве тоже смогут использовать этот порт.</p>
+<label for="secondary-app">Приложение, которое подключается к серверу</label>
+<select id="secondary-app" required aria-describedby="secondary-app-help"></select>
+<p id="secondary-app-path" class="application-path" hidden></p>
+<p id="secondary-app-help" class="small">Выберите процесс SOCKS5. Клиенты с полным доверием скрыты. Если нужного клиента нет, добавьте его в разделе «Приложения».</p>
+<p class="small" id="secondary-empty" hidden>Откройте «Приложения» и добавьте клиент или снимите полное доверие к нему.</p>
+<label for="secondary-port">Порт SOCKS5 на 127.0.0.1</label>
+<input id="secondary-port" type="number" inputmode="numeric" min="1" max="65535" step="1" required placeholder="1080">
+<label for="secondary-endpoint">Публичный IP и порт VPN-сервера</label>
+<input id="secondary-endpoint" type="text" required maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="IP:порт или [IPv6]:порт" aria-describedby="secondary-exception">
+<p class="small" id="secondary-exception">Только выбранный клиент сможет напрямую подключаться к этому серверу. Его IP не должен входить в разрешённые адреса «Сети».</p>
+</div>
+<div id="secondary-import" hidden>
+<label for="secondary-uri">Ссылка VLESS от второго провайдера</label>
+<input id="secondary-uri" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required placeholder="vless://…" aria-describedby="secondary-help">
+<p class="small" id="secondary-help">Нужна ссылка VLESS + REALITY с XHTTP или TCP и публичным IP сервера. Ссылка хранится только на этом устройстве. Второе приложение запускать не нужно.</p>
+</div>
+<p id="secondary-scope"></p>
+<div class="dialog-actions">
+<button id="secondary-cancel" type="button" class="secondary">Отмена</button>
+<button id="secondary-save" type="submit" class="primary">Выбрать «Два VPN»</button>
+</div>
+</form>
+</dialog>
 <dialog id="key-rotation" aria-labelledby="key-rotation-title"><form method="dialog">
 <h2 id="key-rotation-title">Заменить ключ доступа</h2>
 <p>Введите текущий ключ. Старый ключ, устройства и коды привязки будут отозваны. Сохраните новый ключ для повторного входа.</p>
@@ -318,7 +356,7 @@
 </p>
 <p id="application-identity" class="application-path">
 </p>
-<p>Если доверяете приложению, направьте весь его трафик через VPN. Или разрешите ему только выбранные адреса. Без разрешения приложение не сможет использовать VPN, даже для адресов из общего списка. Решение сохраняется в аккаунте для этого приложения и платформы.</p>
+<p id="application-consent">Если доверяете приложению, направьте весь его трафик через VPN. Или разрешите ему только выбранные адреса. Без разрешения приложение не сможет использовать VPN, даже для адресов из общего списка. Решение сохраняется в аккаунте для этого приложения и платформы.</p>
 <div class="dialog-actions">
 <button class="secondary" value="addresses">Разрешить выбранные адреса</button>
 <button class="secondary" value="denied" autofocus="">Запретить VPN</button>

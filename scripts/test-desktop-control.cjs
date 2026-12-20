@@ -60,8 +60,9 @@ async function testInstallerDelegation(platform) {
   }});
  await api('rules',{action:'approve',target:'example.com'});await api('dismiss',{target:'example.net'});
  await api('login',{access_key:'test-only'});
+ await api('secondary-vpn',{remove:true,confirm:true});
  denied=true;await assert.rejects(()=>api('revoke',{id:'other'}),/Отменено/);
- assert.deepEqual(approvals,['settings-session','login','revoke']);
+ assert.deepEqual(approvals,['settings-session','login','secondary-vpn','revoke']);
 }
 
 async function testSettingsSession(platform) {

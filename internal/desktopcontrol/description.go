@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"unicode"
+
+	"github.com/jEUGENEdev/vpn/internal/transport"
 )
 
 // Description comes from the service's actual immutable request, not from the
@@ -51,16 +53,44 @@ func Description(action string, raw json.RawMessage, server string, application 
 			name = application(id)
 		}
 		decision, _ := data["decision"].(string)
-		labels := map[string]string{"trusted": "ВЕСЬ трафик приложения через VPN", "addresses": "VPN только для разрешённых адресов", "denied": "Запретить VPN приложению"}
+		labels := map[string]string{"trusted": "ВЕСЬ трафик приложения через VPN", "addresses": "VPN только для разрешённых адресов", "denied": "Запретить приложению использовать «Сеть»"}
 		if labels[decision] == "" {
 			return "", errors.New("invalid decision")
 		}
 		lines = append(lines, "Приложение: "+clean(name), labels[decision])
+	case "secondary-vpn":
+		if _, ok := data["app_id"]; ok {
+			p, err := transport.ParseCompanion(data)
+			if err != nil {
+				return "", err
+			}
+			name := p.AppID
+			if application != nil {
+				name = application(p.AppID)
+			}
+			lines = append(lines, "Включить режим «Два VPN» и передавать остальные подключения всех приложений в локальный SOCKS5 выбранного клиента.", clean(name), "ID "+p.AppID, fmt.Sprintf("Прокси 127.0.0.1:%d. Разрешить этому клиенту прямое соединение только с %s.", p.Port, p.Endpoint))
+			break
+		}
+		if data["confirm"] != true || len(data) != 2 {
+			return "", errors.New("invalid secondary profile request")
+		}
+		if data["remove"] == true {
+			lines = append(lines, "Удалить сохранённый профиль второго VPN с этого устройства.")
+			break
+		}
+		uri, _ := data["uri"].(string)
+		endpoint, err := transport.SecondaryURI(strings.TrimSpace(uri)).Endpoint()
+		if err != nil {
+			return "", err
+		}
+		lines = append(lines, "Сохранить второй VPN "+endpoint+" вместо прежнего профиля и выбрать режим «Два VPN». Когда VPN включён, этот сервер будет получать трафик всех приложений вне правил и блокировок «Сети».")
 	case "traffic-mode":
 		mode, _ := data["mode"].(string)
 		switch mode {
 		case "all":
 			lines = append(lines, "Разрешить VPN ВСЕМ приложениям и направить весь интернет-трафик через VPN.")
+		case "dual":
+			lines = append(lines, "Включить режим «Два VPN». Трафик всех приложений вне правил и блокировок «Сети» пойдёт через сохранённый второй VPN.")
 		case "selective":
 			lines = append(lines, "Вернуть выборочные разрешения. Остальной трафик сможет идти напрямую.")
 		default:

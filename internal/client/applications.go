@@ -216,6 +216,17 @@ func (c *Client) routeLocked(target, appID string) policy.Route {
 		}
 		return policy.AppVPN
 	}
+	// Only the selective direct branch can use the second provider. Never
+	// send primary denials, protected addresses or trusted apps to it.
+	if c.config.TrafficMode == TrafficDual {
+		if c.powerPending || c.powerError != "" || !c.secondaryAvailableLocked() {
+			return policy.Block
+		}
+		if p := c.config.External; p != nil && (appID == "" || appID == p.AppID) {
+			return policy.Block
+		}
+		return policy.Secondary
+	}
 	return route
 }
 
@@ -225,7 +236,7 @@ func (c *Client) applicationAllowedLocked(appID string) bool {
 }
 
 func (c *Client) wantsVPNLocked(target, appID string) bool {
-	return !c.config.Disabled && (c.config.TrafficMode == TrafficAll || policy.Approved(c.effectiveRules(), target) || c.apps[appID].Decision == "trusted")
+	return !c.config.Disabled && (c.config.TrafficMode == TrafficAll || c.config.TrafficMode == TrafficDual || policy.Approved(c.effectiveRules(), target) || c.apps[appID].Decision == "trusted")
 }
 func (c *Client) needsApplicationTunnelLocked() bool {
 	if c.config.TrafficMode == TrafficAll {
@@ -269,6 +280,10 @@ func (c *Client) applicationAction(ctx context.Context, data any) (any, error) {
 	c.change.Lock()
 	defer c.change.Unlock()
 	c.mu.Lock()
+	if p := c.config.External; c.config.TrafficMode == TrafficDual && p != nil && id == p.AppID && decision == "trusted" {
+		c.mu.Unlock()
+		return nil, errors.New("клиент второго VPN нельзя одновременно направлять через «Сеть»")
+	}
 	app, ok := c.apps[id]
 	if !ok {
 		c.mu.Unlock()

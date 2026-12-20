@@ -68,7 +68,14 @@ function confirmChange(title,description){
     d.showModal();
   });
 }
-async function approve(target){if(!await confirmChange('Разрешить '+target+'?','Домен и его поддомены будут использовать VPN. При сбое соединения блокируются до восстановления VPN или ручного выключения.'+(state.status==='disabled'?' Сейчас VPN выключен: до включения трафик идёт напрямую.':'')))return;await act('rules',{target,action:'approve',revision:state.revision});toast('Разрешение сохранено')}
+async function approve(target){
+  const summary=state.traffic_mode==='dual'
+    ?'Приложения с разрешением будут подключаться к этому адресу и его поддоменам только через «Сеть». Для остальных приложений адреса будут заблокированы.'
+    :'Домен и его поддомены будут использовать VPN. При сбое соединения блокируются до восстановления VPN или ручного выключения.';
+  if(!await confirmChange('Разрешить '+target+'?',summary+(state.status==='disabled'?' Сейчас VPN выключен. До включения трафик идёт напрямую.':'')))return;
+  await act('rules',{target,action:'approve',revision:state.revision});
+  toast('Разрешение сохранено');
+}
 function row(title,description,buttons){const e=element('div',undefined,'list-row'),copy=element('div',undefined,'row-copy');copy.append(element('strong',title),element('p',description));e.append(copy);const actions=element('div',undefined,'row-actions');actions.append(...buttons);e.append(actions);return e}
 function empty(list,text){if(!list.childElementCount)list.append(element('div',text,'empty'))}
 function renderDeviceIdentity(){const identity=state.device||{};$('device-detected').hidden=mode==='register';$('device-detected').textContent=identity.name?'Устройство: '+identity.name+' · определено автоматически':'Имя не определено. После входа выберите устройство или добавьте текущее.'}
@@ -76,27 +83,40 @@ function renderPolicySync(){const pending=state.policy_sync_pending||0,node=$('p
 function resetDeviceChoice(){$('device-choice-label').hidden=true;$('device-choice-hint').hidden=true;$('device-choice').required=false;$('device-choice').replaceChildren()}
 function chooseDevice(devices){const field=$('device-choice');field.replaceChildren(new Option('Выберите устройство',''));for(const d of devices||[])field.add(new Option(d.name+' · '+d.platform,d.id));field.add(new Option('Добавить текущее устройство','new'));field.required=true;$('device-choice-label').hidden=false;$('device-choice-hint').hidden=false;field.focus()}
 function render(){renderDeviceIdentity();const bound=!!state.account_id,reauth=state.status==='auth_required'||state.auth_required,logged=bound&&!reauth;$('tab-register').disabled=bound;$('tab-pair').disabled=bound;$('bootstrap').disabled=false;$('import-profile').disabled=false;renderPower();renderTrafficMode();$('auth-hint').textContent=reauth?'Срок доступа истёк или доступ отозван. Войдите в тот же аккаунт по актуальному ключу. При отзыве профиля сначала импортируйте новый.':mode==='register'?'Выберите имя. Сервер выдаст ключ, а администратор одобрит заявку.':'Вставьте ключ доступа. Имя аккаунта появится после входа.';if(reauth&&mode!=='login')authMode('login');$('setup').hidden=logged;$('dashboard').hidden=!logged;document.querySelectorAll('[data-view]').forEach(b=>b.disabled=!logged);if(!logged)return;const rules=state.rules||[],requests=requestGroups(),devices=state.devices||[];$('account-chip').textContent=state.login||'Аккаунт · '+state.account_id.slice(0,6);$('approved-count').textContent=rules.length;$('pending-count').textContent=requests.length;$('request-count').textContent=requests.length;$('device-count').textContent=devices.filter(d=>!d.revoked&&Date.parse(d.expires)>Date.now()).length;
-const scoped=state.native_app_scope&&state.traffic_mode!=='all';$('guard-warning').hidden=!window.LineBridge||state.vpn_enabled===false||(!scoped&&state.guard);$('guard-title').textContent=scoped&&state.guard?'Android блокирует приложения вне VPN':'Защита при остановке приложения';$('guard-description').textContent=scoped?'В выборочном режиме приложения без разрешения используют обычную сеть. Системная настройка «Блокировать соединения без VPN» лишит их интернета. Без неё Android не гарантирует защиту при остановке процесса VPN.':'Включите «Постоянная VPN» и «Блокировать соединения без VPN» в Android. Это предотвращает прямой доступ при остановке процесса приложения.';const off=state.vpn_enabled===false&&state.status==='disabled'&&!powerBusy,ok=!off&&state.status==='ready'&&state.tunnel&&!state.protection_blocked;$('status-badge').dataset.status=ok?'ready':'warning';$('status-label').textContent=off?'VPN ВЫКЛЮЧЕН':ok?'ЗАЩИТА ВКЛЮЧЕНА':'ОЖИДАЕМ VPN';$('hero-description').textContent=off?'Вы отключили VPN. Все адреса и приложения подключаются напрямую. Правила сохранены.':ok?(state.traffic_mode==='all'?'Весь интернет-трафик приложений и DNS — через VPN. При сбое прямого обхода нет.':'VPN доступен только разрешённым приложениям. Остальной трафик — по сохранённым правилам.'):state.tunnel||state.guard?(state.traffic_mode==='all'?'VPN недоступен. Весь интернет-трафик заблокирован до восстановления или ручного выключения.':'VPN недоступен. Защищённые адреса и приложения не переходят на прямое подключение.'):'Туннель не запущен. Защита зависит от системной блокировки; откройте настройки VPN.';
+const dual=state.traffic_mode==='dual', scoped=state.native_app_scope&&!dual&&state.traffic_mode!=='all';$('guard-warning').hidden=!window.LineBridge||state.vpn_enabled===false||(!scoped&&state.guard);$('guard-title').textContent=scoped&&state.guard?'Android блокирует приложения вне VPN':'Защита при остановке приложения';$('guard-description').textContent=scoped?'В выборочном режиме приложения без разрешения используют обычную сеть. Системная настройка «Блокировать соединения без VPN» лишит их интернета. Без неё Android не гарантирует защиту при остановке процесса VPN.':'Включите «Постоянная VPN» и «Блокировать соединения без VPN» в Android. Это предотвращает прямой доступ при остановке процесса приложения.';const off=state.vpn_enabled===false&&state.status==='disabled'&&!powerBusy,ok=!off&&state.status==='ready'&&state.tunnel&&!state.protection_blocked;$('status-badge').dataset.status=ok?'ready':'warning';$('status-label').textContent=off?'VPN ВЫКЛЮЧЕН':ok?'ЗАЩИТА ВКЛЮЧЕНА':'ОЖИДАЕМ VPN';$('hero-description').textContent=off?'Вы отключили VPN. Все адреса и приложения подключаются напрямую. Правила сохранены.':ok?(state.traffic_mode==='all'?'Весь интернет-трафик приложений и DNS — через VPN. При сбое прямого обхода нет.':'VPN доступен только разрешённым приложениям. Остальной трафик — по сохранённым правилам.'):state.tunnel||state.guard?(state.traffic_mode==='all'?'VPN недоступен. Весь интернет-трафик заблокирован до восстановления или ручного выключения.':'VPN недоступен. Защищённые адреса и приложения не переходят на прямое подключение.'):'Туннель не запущен. Защита зависит от системной блокировки; откройте настройки VPN.';
+if(dual&&ok)$('hero-description').textContent='«Сеть» обслуживает разрешённые адреса и доверенные приложения. Остальные подключения идут через второй VPN.';
 if(state.partial_outage){$('status-label').textContent='ОШИБКИ ОТДЕЛЬНЫХ СОЕДИНЕНИЙ';$('hero-description').textContent='Некоторые соединения завершились ошибкой. Повторные попытки идут через VPN; остальные соединения продолжают работать.';}
 $('sync-warning').hidden=off||!state.sync_pending;
 $('sync-warning').textContent='Не удалось обновить правила с сервера. Сохранённые правила и работающие VPN-соединения остаются активны.';
 const issues=off?[]:(state.vpn_issues||[]);
 $('vpn-issues').hidden=!issues.length;
 $('vpn-issues-summary').textContent='Соединения без подтверждённого восстановления: '+issues.length;
-$('vpn-issues-list').replaceChildren(...issues.map(issue=>element('li',(issue.target.includes(':')?'['+issue.target+']':issue.target)+':'+issue.port+' · '+String(issue.network||'tcp').toUpperCase()+' · '+(issue.source?.name||'Источник не определён')+' · Только через VPN · '+new Date(issue.at).toLocaleTimeString())));
+$('vpn-issues-list').replaceChildren(...issues.map(issue=>element('li',(issue.target.includes(':')?'['+issue.target+']':issue.target)+':'+issue.port+' · '+String(issue.network||'tcp').toUpperCase()+' · '+(issue.source?.name||'Источник не определён')+(issue.route==='secondary'?' · Второй VPN · ':dual?' · «Сеть» · ':' · Только через VPN · ')+new Date(issue.at).toLocaleTimeString())));
+if(dual&&!off&&state.secondary_unavailable){
+  $('status-badge').dataset.status='warning';
+  $('status-label').textContent='ВТОРОЙ VPN НЕДОСТУПЕН';
+  $('hero-description').textContent='Трафик второго VPN заблокирован. Правила «Сети» продолжают действовать.';
+}
 if(powerBusy||state.power_transition||state.power_error||state.status==='system_blocked'){
   $('status-badge').dataset.status='warning';
   $('status-label').textContent=(powerBusy||state.power_transition)?'ПЕРЕКЛЮЧАЕМ СЕТЬ':state.status==='system_blocked'?'ИНТЕРНЕТ ЗАБЛОКИРОВАН ANDROID':'ОШИБКА НАСТРОЙКИ СЕТИ';
   $('hero-description').textContent=(powerBusy||state.power_transition)?'Восстанавливаем сетевые настройки. Дождитесь завершения переключения.':state.power_error||'VPN выключен, но системная блокировка Android запрещает прямое подключение.';
 }
-$('address-route-description').textContent=off?'Правила сохранены. Пока VPN выключен, эти адреса тоже идут напрямую.':'Только через VPN. При сбое — блокировка до восстановления или ручного выключения.';$('address-route-tag').textContent=off?'Напрямую':state.protection_blocked?'Ожидаем VPN':'Только VPN';
-$('route-summary').textContent=off?'VPN ВЫКЛЮЧЕН':state.traffic_mode==='all'?'ВЕСЬ ТРАФИК':'ВЫБОРОЧНО';
-$('other-route-description').textContent=off?'Все адреса идут напрямую.':state.traffic_mode==='all'?'Также через VPN. При сбое — блокировка без прямого обхода.':'Напрямую, кроме доверенных приложений: они всегда используют VPN.';
-$('other-route-tag').textContent=off?'Напрямую':state.traffic_mode==='all'?'Только VPN':'По правилам';
+const full=state.traffic_mode==='all';
+$('route-summary').textContent=off?'VPN ВЫКЛЮЧЕН':dual?'ДВА VPN':full?'ВЕСЬ ТРАФИК':'ВЫБОРОЧНО';
+$('address-route-description').textContent=off?'Правила сохранены. Пока VPN выключен, эти адреса тоже идут напрямую.'
+  :dual?'Через «Сеть» для приложений с разрешением. Без разрешения адрес заблокирован.'
+  :'Только через VPN. При сбое — блокировка до восстановления или ручного выключения.';
+$('address-route-tag').textContent=off?'Напрямую':dual?'«Сеть»':state.protection_blocked?'Ожидаем VPN':'Только VPN';
+$('other-route-description').textContent=off?'Все адреса идут напрямую.'
+  :dual?'Через второй VPN. Доверенные приложения остаются в «Сети».'
+  :full?'Также через VPN. При сбое — блокировка без прямого обхода.'
+  :'Напрямую, кроме доверенных приложений: они всегда используют VPN.';
+$('other-route-tag').textContent=off?'Напрямую':dual?'По приложению':full?'Только VPN':'По правилам';
 renderPolicySync();renderTraffic();renderStableRules();renderStableDevices();
 renderActivity();
 for(const e of state.events||[]){if(Number(e.id)<=Number(lastEvent||0))continue;if(window.linevpn)window.linevpn.notify(e);lastEvent=e.id}}
-async function update(){const sequence=++updateSequence;try{const fresh=await api('state');if(sequence!==updateSequence)return;state=fresh;render()}catch(e){if(powerBusy||state.power_transition)return;$('vpn-toggle').disabled=true;$('traffic-mode').disabled=true;$('status-badge').dataset.status='warning';$('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';$('hero-description').textContent='Состояние службы неизвестно. Не отключайте системную защиту: дождитесь перезапуска службы или явно выключите VPN.'}}
+async function update(){const sequence=++updateSequence;try{const fresh=await api('state');if(sequence!==updateSequence)return;state=fresh;render()}catch(e){if(powerBusy||state.power_transition)return;$('vpn-toggle').disabled=true;$('traffic-mode').disabled=true;$('secondary-edit').disabled=true;$('secondary-remove').disabled=true;$('secondary-save').disabled=true;$('status-badge').dataset.status='warning';$('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';$('hero-description').textContent='Состояние службы неизвестно. Не отключайте системную защиту: дождитесь перезапуска службы или явно выключите VPN.'}}
 function authMode(m){
   mode=m;resetDeviceChoice();renderDeviceIdentity();
   ['login','register','pair'].forEach(x=>{$('tab-'+x).classList.toggle('selected',x===m);$('tab-'+x).setAttribute('aria-pressed',String(x===m))});
@@ -151,32 +171,123 @@ function renderPower(){
   $('vpn-toggle').textContent=pending?'Переключаем…':!enabled&&state.power_error?'Повторить выключение':enabled?'Выключить VPN':'Включить VPN';
   $('vpn-toggle').disabled=!!pending||trafficBusy;$('vpn-toggle').setAttribute('aria-pressed',String(enabled));
   $('vpn-mode-note').hidden=false;
-  $('vpn-mode-note').textContent=pending?'Переключаем сетевые настройки. Фоновая служба может кратковременно перезапуститься.':state.power_error?'Не удалось переключить сеть: '+state.power_error:state.status==='system_blocked'?'Android блокирует интернет: прямой режим не запущен. Повторите переключение.':enabled?state.traffic_mode==='all'?'Весь трафик через VPN. При сбое соединения блокируются. Выборочные разрешения сохранены.':'Разрешённые адреса и доверенные приложения используют только VPN. При сбое ждут восстановления. Прямой доступ — после ручного выключения.':'VPN выключен. Все соединения идут напрямую, без VPN-сервера. Правила сохранены.';
+  $('vpn-mode-note').textContent=pending?'Переключаем сетевые настройки. Фоновая служба может кратковременно перезапуститься.':state.power_error?'Не удалось переключить сеть: '+state.power_error:state.status==='system_blocked'?'Android блокирует интернет: прямой режим не запущен. Повторите переключение.':enabled?state.traffic_mode==='dual'?'Два VPN. При сбое соединение блокируется до восстановления своего маршрута.':state.traffic_mode==='all'?'Весь трафик через VPN. При сбое соединения блокируются. Выборочные разрешения сохранены.':'Разрешённые адреса и доверенные приложения используют только VPN. При сбое ждут восстановления. Прямой доступ — после ручного выключения.':'VPN выключен. Все соединения идут напрямую, без VPN-сервера. Правила сохранены.';
+}
+function externalLabel(external){
+  const app=(state.applications||[]).find(a=>a.id===external.app_id);
+  return (app?.name||'Клиент не найден')+' · SOCKS5 на 127.0.0.1:'+external.port+' · сервер '+external.endpoint;
+}
+function dualConsent(external){
+  return 'Разрешённые адреса и доверенные приложения остаются в «Сети». Без разрешения защищённые адреса заблокированы. Остальной трафик всех приложений пойдёт через второй VPN, даже если доступ к «Сети» запрещён.'+
+    (external?' Если источник не определён или SOCKS5 не поддерживает UDP, такие соединения блокируются.':'')+
+    ' При сбое прямого обхода нет.'+(state.vpn_enabled===false?' Режим начнёт действовать после включения VPN.':' Текущие соединения закроются.');
+}
+function updateSecondarySave(){
+  const noApps=!$('secondary-external').hidden&&!$('secondary-empty').hidden;
+  $('secondary-save').disabled=$('traffic-mode').disabled||noApps;
 }
 function renderTrafficMode(){
-  const full=state.traffic_mode==='all';
-  $('traffic-mode').value=full?'all':'selective';
-  $('traffic-mode').disabled=trafficBusy||powerBusy||!!state.power_transition||!state.account_id;
-  $('traffic-mode-description').textContent=full
-    ?'Разрешение на VPN для всех приложений этого устройства, включая неизвестные. DNS и интернет-трафик идут через VPN; при сбое блокируются. Локальная сеть недоступна. Выборочные правила сохранены.'
+  const full=state.traffic_mode==='all', dual=state.traffic_mode==='dual';
+  const disabled=trafficBusy||powerBusy||!!state.power_transition||!state.account_id;
+  $('traffic-mode').value=state.traffic_mode||'selective';
+  $('traffic-mode').disabled=disabled;
+  $('secondary-actions').hidden=!dual&&!state.secondary_configured;
+  $('secondary-warning').hidden=!dual||!state.secondary_unavailable||state.vpn_enabled===false;
+  $('secondary-edit').disabled=disabled;
+  $('secondary-remove').disabled=disabled||dual;
+  updateSecondarySave();
+  $('traffic-mode-description').textContent=dual
+    ?((state.secondary_external?externalLabel(state.secondary_external):'Второй VPN по ссылке VLESS')+'. Для удаления второго VPN сначала выберите другой режим.')
+    :full?'Разрешение на VPN для всех приложений этого устройства, включая неизвестные. DNS и интернет-трафик идут через VPN; при сбое блокируются. Локальная сеть недоступна. Выборочные правила сохранены.'
     :'VPN требует разрешения приложению: весь его трафик или только выбранные адреса. Неизвестные приложения не получают доступ через общие правила адресов.';
-  if(state.native_app_scope&&!full)$('traffic-mode-description').textContent+=' Приложения без разрешения исключены из системной VPN-сети и используют обычный DNS. Правила адресов действуют внутри разрешённых приложений. Наличие VPN-интерфейса может быть обнаружено отдельно.';
+  if(state.native_app_scope&&!full&&!dual)$('traffic-mode-description').textContent+=' Приложения без разрешения исключены из системной VPN-сети и используют обычный DNS. Правила адресов действуют внутри разрешённых приложений. Наличие VPN-интерфейса может быть обнаружено отдельно.';
+  if(!dual&&state.secondary_configured)$('traffic-mode-description').textContent+=' Настройки второго VPN сохранены на устройстве и не используются.';
   if(state.vpn_enabled===false)$('traffic-mode-description').textContent+=' Режим начнёт действовать после включения VPN.';
 }
+async function changeTraffic(action,data){
+  if(trafficBusy||powerBusy||state.power_transition||!state.account_id)return;
+  ++updateSequence;trafficBusy=true;render();
+  try{
+    const out=await api(action,data);
+    ++updateSequence;state=out;render();
+    toast(data.remove?'Настройки второго VPN удалены.':'Режим сохранён.'+(state.protection_blocked?' Ждём VPN; прямой обход запрещён.':''));
+  }catch(e){toast(e.message);await update()}finally{trafficBusy=false;render()}
+}
+function secondaryTab(external){
+  for(const [tab,active] of [[$('secondary-app-tab'),external],[$('secondary-link-tab'),!external]]){
+    tab.classList.toggle('selected',active);
+    tab.setAttribute('aria-pressed',String(active));
+  }
+  $('secondary-import').hidden=external;
+  $('secondary-external').hidden=!external;
+  $('secondary-uri').disabled=external;
+  if(external)$('secondary-uri').value='';
+  for(const id of ['secondary-app','secondary-port','secondary-endpoint'])$(id).disabled=!external;
+  $('secondary-scope').textContent=dualConsent(external);
+  updateSecondarySave();
+}
+function editSecondary(){
+  const external=state.secondary_external;
+  $('secondary-title').textContent=state.secondary_configured||state.traffic_mode==='dual'?'Настроить второй VPN':'Добавить второй VPN';
+  $('secondary-uri').value='';
+  const apps=$('secondary-app');
+  apps.replaceChildren(new Option('Выберите приложение',''));
+  for(const app of state.applications||[]){
+    if(app.decision!=='trusted')apps.add(new Option(app.name+' · '+app.path,app.id));
+  }
+  $('secondary-empty').hidden=apps.options.length>1;
+  $('secondary-app-help').hidden=!$('secondary-empty').hidden;
+  apps.value=external?.app_id||'';
+  apps.onchange();
+  $('secondary-port').value=external?.port||'';
+  $('secondary-endpoint').value=external?.endpoint||'';
+  secondaryTab(!!external||!state.secondary_configured);
+  $('secondary-dialog').showModal();
+  $('secondary-dialog').scrollTop=0;
+}
+$('secondary-app').onchange=()=>{
+  const selected=(state.applications||[]).find(a=>a.id===$('secondary-app').value);
+  $('secondary-app-path').textContent=selected?.path||'';
+  $('secondary-app-path').hidden=!selected;
+};
+$('secondary-app-tab').onclick=()=>secondaryTab(true);
+$('secondary-link-tab').onclick=()=>secondaryTab(false);
+$('secondary-edit').onclick=editSecondary;
+$('secondary-cancel').onclick=()=>$('secondary-dialog').close();
+$('secondary-dialog').addEventListener('close',()=>{
+  if(!$('secondary-dialog').open)$('secondary-uri').value='';
+});
+$('secondary-form').onsubmit=async event=>{
+  event.preventDefault();
+  if($('secondary-save').disabled||!$('secondary-dialog').open||!$('secondary-form').reportValidity())return;
+  const data={confirm:true};
+  if(!$('secondary-external').hidden){
+    data.app_id=$('secondary-app').value;
+    data.port=$('secondary-port').valueAsNumber;
+    data.endpoint=$('secondary-endpoint').value.trim();
+  }else{
+    data.uri=$('secondary-uri').value.trim();
+    $('secondary-uri').value='';
+    if(!data.uri)return;
+  }
+  $('secondary-dialog').close();
+  await changeTraffic('secondary-vpn',data);
+};
+$('secondary-remove').onclick=async()=>{
+  if($('secondary-remove').disabled||!await confirmChange('Удалить второй VPN?', 'Настройки второго VPN будут удалены из «Сети» на этом устройстве. Текущий режим сохранится.'))return;
+  await changeTraffic('secondary-vpn',{remove:true,confirm:true});
+};
 $('traffic-mode').onchange=async()=>{
   const requested=$('traffic-mode').value, previous=state.traffic_mode||'selective';
   renderTrafficMode();
-  if(requested===previous||trafficBusy||powerBusy||state.power_transition)return;
-  const accepted=await confirmChange(requested==='all'?'Направлять весь трафик через VPN?':'Вернуть выборочные разрешения?',requested==='all'
+  if(requested===previous||$('traffic-mode').disabled)return;
+  if(requested==='dual'&&!state.secondary_configured){editSecondary();return}
+  const accepted=requested==='dual'?await confirmChange('Использовать два VPN?',
+    (state.secondary_external?externalLabel(state.secondary_external)+'. Прямой доступ к серверу получит только выбранный клиент. ':'')+dualConsent(!!state.secondary_external))
+    :await confirmChange(requested==='all'?'Направлять весь трафик через VPN?':'Вернуть выборочные разрешения?',requested==='all'
     ?'VPN будет разрешён всем приложениям на устройстве. При сбое интернета через VPN прямого обхода не будет. Доступ к локальной сети будет заблокирован. Сохранённые разрешения приложений начнут действовать после возврата в выборочный режим.'
     :'Снова начнут действовать разрешения приложений и адресов. Остальные соединения смогут идти напрямую. Текущие подключения будут закрыты.');
-  if(!accepted)return;
-  ++updateSequence;trafficBusy=true;render();
-  try{
-    const out=await api('traffic-mode',{mode:requested});
-    ++updateSequence;state=out;render();
-    toast('Режим сохранён.'+(state.protection_blocked?' Ждём VPN; прямой обход запрещён.':''));
-  }catch(e){toast(e.message);await update()}finally{trafficBusy=false;render()}
+  if(accepted)await changeTraffic('traffic-mode',{mode:requested});
 };
 async function waitForPower(enabled){
   const deadline=Date.now()+60000;

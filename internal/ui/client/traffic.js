@@ -54,6 +54,7 @@ function buildRequestGroup(group) {
 }
 function patchRequestGroup(card, group) {
   const entries = group.requests || [];
+  setText(card.querySelector('.row-actions .secondary'), state.traffic_mode==='dual'?'Отклонить запрос':'Оставить напрямую');
   setText(card.querySelector('.row-copy p'), 'Нет ответа напрямую · адресов: ' + entries.length + ' · наблюдений: ' + group.count);
   setText(card.querySelector('.request-sources'), sourceSummary(group.sources, group.unknown_source));
   setText(card.querySelector('summary'), 'Адреса и приложения (' + entries.length + ')');
@@ -77,18 +78,36 @@ function patchRequestGroup(card, group) {
 function renderTraffic() {
   const groups = requestGroups();
   reconcileRows($('requests-list'), groups, g => g.target, trafficRows, buildRequestGroup, patchRequestGroup);
-  empty($('requests-list'), 'Прямые подключения работают. Предложения появятся только после повторных ошибок или отсутствия ответа.');
+  empty($('requests-list'), state.traffic_mode==='dual'&&state.vpn_enabled!==false?'Запросов нет. В режиме «Два VPN» прямые подключения не используются.':'Прямые подключения работают. Предложения появятся только после повторных ошибок или отсутствия ответа.');
   searchStatus('traffic-search-status', groups.filter(trafficMatches).length, groups.length);
   renderApplications();
 }
+function isSecondaryClient(id) {
+  return state.traffic_mode==='dual' && !!id && state.secondary_external?.app_id===id;
+}
+function dualApplicationNote(decision,id) {
+  if(isSecondaryClient(id))return decision==='trusted'?'Отключите доверие всему трафику клиента SOCKS5':'Клиент SOCKS5 · прямой доступ только к серверу второго VPN';
+  if(decision==='trusted')return state.app_tunnel?'Весь трафик через «Сеть»':'Ждём «Сеть» · второй VPN не используется';
+  if(decision==='addresses')return 'Разрешённые адреса через «Сеть», остальные через второй VPN';
+  return 'Защищённые адреса заблокированы, остальные через второй VPN';
+}
+function applicationDecisionMessage(decision,id) {
+  if(state.vpn_enabled===false)return 'Решение сохранено. Оно начнёт действовать после включения VPN.';
+  if(state.traffic_mode==='all')return 'Решение сохранено для выборочного режима. Сейчас VPN разрешён всем приложениям.';
+  if(state.traffic_mode==='dual')return dualApplicationNote(decision,id);
+  return decision==='trusted'?'Приложение использует VPN':decision==='denied'?'Доступ приложения к VPN запрещён':'Разрешён VPN для выбранных адресов';
+}
 async function decideApplication(app, decision) {
-  if (decision === 'trusted' && !await confirmChange('Доверить VPN приложению «' + app.name + '»?', 'Весь трафик этого приложения пойдёт через VPN. Решение сохранится в аккаунте для этого приложения и платформы, в том числе после переустановки. При сбое VPN прямое подключение для него запрещено. Правила адресов для остальных приложений не изменятся.\n' + app.path)) return;
+  if (decision === 'trusted' && !await confirmChange('Доверить VPN приложению «' + app.name + '»?', 'Весь трафик этого приложения пойдёт через «Сеть». Решение сохранится в аккаунте для этого приложения и платформы, в том числе после переустановки. При сбое VPN прямое подключение для него запрещено. Правила адресов для остальных приложений не изменятся.\n' + app.path)) return;
   const result = await act('applications', {id:app.id, decision});
-  toast(result.message || (state.traffic_mode === 'all' ? 'Решение сохранено для выборочного режима. Сейчас VPN разрешён всем приложениям.' : state.vpn_enabled === false ? 'Решение сохранено. Оно начнёт действовать после включения VPN.' : decision === 'trusted' ? 'Приложение использует VPN' : decision === 'denied' ? 'Доступ приложения к VPN запрещён' : 'Разрешён VPN для выбранных адресов'));
+  toast(result.message || applicationDecisionMessage(decision,app.id));
 }
 function renderApplications() {
   const apps = state.applications || [];
-  $('application-count').textContent = (state.pending_applications || []).length;
+  const dual = state.traffic_mode==='dual';
+  setText($('application-prompt').querySelector('[value="denied"]'), dual?'Запретить «Сеть»':'Запретить VPN');
+  $('application-consent').hidden=dual;
+  $('application-count').textContent = (state.pending_applications || []).filter(a=>!isSecondaryClient(a.id)).length;
   $('attribution-note').hidden = !!state.attribution_available;
   reconcileRows($('applications-list'), apps, a => a.id, applicationRows,
     app => {
@@ -99,19 +118,20 @@ function renderApplications() {
       ];
       const card = row(app.name, '', choices.map(([decision, label, style]) => button(label, style,
         () => decideApplication(app, decision),
-        () => (state.applications || []).some(a => a.id === app.id && a.decision === decision))));
+        () => (decision==='trusted'&&isSecondaryClient(app.id)) || (state.applications || []).some(a => a.id === app.id && a.decision === decision))));
       card.querySelector('.row-copy').append(element('p', app.path, 'application-path'), element('p', '', 'application-target'));
       return card;
     },
     (card, app) => {
       setText(card.querySelector('.row-copy strong'), app.name);
-      const excluded=state.native_app_scope&&state.traffic_mode!=='all'&&state.vpn_enabled!==false&&app.decision!=='trusted'&&app.decision!=='addresses';
-      setText(card.querySelector('.row-copy p'), excluded ? (state.guard ? 'Вне VPN · интернет заблокирован настройкой Android' : 'Вне VPN · обычная сеть и DNS') : powerRouteNote('Решение') || (state.traffic_mode === 'all' ? 'Весь трафик через VPN · выборочное решение сохранено' : app.decision === 'trusted' ? (state.app_tunnel ? 'Доверенное · весь трафик через VPN' : 'Доверенное · VPN недоступен, прямое подключение запрещено') : app.decision === 'addresses' ? 'VPN только для разрешённых адресов' : app.decision === 'denied' ? 'VPN запрещён · защищённые адреса заблокированы' : 'VPN ещё не разрешён · защищённые адреса заблокированы'));
+      const excluded=state.native_app_scope&&!dual&&state.traffic_mode!=='all'&&state.vpn_enabled!==false&&app.decision!=='trusted'&&app.decision!=='addresses';
+      setText(card.querySelector('.row-copy p'), excluded ? (state.guard ? 'Вне VPN · интернет заблокирован настройкой Android' : 'Вне VPN · обычная сеть и DNS') : powerRouteNote('Решение') || (dual ? dualApplicationNote(app.decision,app.id) : state.traffic_mode === 'all' ? 'Весь трафик через VPN · выборочное решение сохранено' : app.decision === 'trusted' ? (state.app_tunnel ? 'Доверенное · весь трафик через VPN' : 'Доверенное · VPN недоступен, прямое подключение запрещено') : app.decision === 'addresses' ? 'VPN только для разрешённых адресов' : app.decision === 'denied' ? 'VPN запрещён · защищённые адреса заблокированы' : 'VPN ещё не разрешён · защищённые адреса заблокированы'));
       setText(card.querySelector('.application-target'), app.target ? 'Последний адрес: ' + app.target : 'Сетевых наблюдений нет');
       setText(card.querySelector('.application-path'), app.path);
       card.hidden = !matchesSearch('applications-search', [app.target, app.decision, ...sourceFields([app])]);
-      card.querySelector('.primary').disabled = app.decision === 'trusted';
+      card.querySelector('.primary').disabled = app.decision === 'trusted' || isSecondaryClient(app.id);
       card.querySelector('.secondary').disabled = app.decision === 'addresses';
+      setText(card.querySelector('.deny-vpn'), dual?'Запретить «Сеть»':'Запретить VPN');
       card.querySelector('.deny-vpn').disabled = app.decision === 'denied';
     });
   $('add-application').hidden = !(window.linevpn?.pickApplication || window.LineBridge?.applicationChoices);
@@ -120,17 +140,21 @@ function renderApplications() {
   maybePromptApplication();
 }
 function maybePromptApplication() {
-	if ($('application-prompt').open && promptedApplication && (state.traffic_mode === 'all' || !(state.pending_applications || []).some(a => a.id === promptedApplication.id))) {
+	if ($('application-prompt').open && promptedApplication && (isSecondaryClient(promptedApplication.id) || state.traffic_mode === 'all' || !(state.pending_applications || []).some(a => a.id === promptedApplication.id))) {
 		$('application-prompt').close('later');
 		return;
 	}
-  if (state.traffic_mode === 'all' || state.vpn_enabled === false || !state.account_id || state.status === 'auth_required' || document.hidden || Date.now() < nextApplicationPrompt || document.querySelector('dialog[open]')) return;
-  const app = (state.pending_applications || []).find(a => !promptedApplications.has(a.id));
+  if (trafficBusy || state.traffic_mode === 'all' || state.vpn_enabled === false || !state.account_id || state.status === 'auth_required' || document.hidden || Date.now() < nextApplicationPrompt || document.querySelector('dialog[open]')) return;
+  const app = (state.pending_applications || []).find(a => !isSecondaryClient(a.id) && !promptedApplications.has(a.id));
   if (!app) return;
   promptedApplication = app;
   promptedApplications.add(app.id);
   $('application-title').textContent = 'Использовать «' + app.name + '» через VPN?';
   $('application-description').textContent = 'Приложение обращается к ' + app.target + '. Разрешите ему VPN для выбранных адресов или для всего трафика. Без разрешения защищённые адреса останутся заблокированы.';
+  if(state.traffic_mode==='dual'){
+    $('application-title').textContent='Разрешить «'+app.name+'» доступ к «Сети»?';
+    $('application-description').textContent='Приложение обращается к '+app.target+'. Без разрешения защищённые адреса заблокированы, остальные идут через второй VPN. Доверие направит всё через «Сеть». Решение сохранится в аккаунте.';
+  }
   $('application-identity').textContent = app.path;
   $('application-prompt').returnValue = '';
   $('application-prompt').showModal();
@@ -139,7 +163,13 @@ function renderStableRules() {
   const pending = state.pending_protection || [];
   reconcileRows($('rules-list'), state.rules || [], target => target, ruleRows,
     target => {
-      const node = row(target, '', [button('Повторить', 'primary', () => approve(target)), button('Удалить', 'secondary danger', async () => { if (await confirmChange('Убрать ' + target + '?', 'Адрес и не покрытые другими правилами поддомены смогут подключаться напрямую. Доверенные приложения продолжат использовать VPN.')) await act('rules', {target, action:'remove', revision:state.revision}); })]);
+      const remove = button('Удалить', 'secondary danger', async () => {
+        const description=state.traffic_mode==='dual'
+          ?'Для адреса и поддоменов без других правил будет использоваться второй VPN. Доверенные приложения продолжат использовать «Сеть».'
+          :'Адрес и не покрытые другими правилами поддомены смогут подключаться напрямую. Доверенные приложения продолжат использовать VPN.';
+        if(await confirmChange('Убрать ' + target + '?', description))await act('rules', {target, action:'remove', revision:state.revision});
+      });
+      const node = row(target, '', [button('Повторить', 'primary', () => approve(target)), remove]);
       const details = element('details', undefined, 'source-details');
       details.append(element('summary', 'Подробнее об источниках'), element('p', '', 'application-path'));
       node.querySelector('.row-copy').append(element('p', '', 'rule-sources'), details);
@@ -243,7 +273,7 @@ function initTraffic() {
     if (!app || !['trusted', 'addresses', 'denied'].includes(decision)) return;
     try {
       const result = await act('applications', {id:app.id, decision});
-      toast(result.message || (decision === 'trusted' ? 'Приложение использует VPN' : decision === 'denied' ? 'Доступ к VPN запрещён' : 'Разрешён VPN для выбранных адресов'));
+      toast(result.message || applicationDecisionMessage(decision,app.id));
     } catch { /* act displays the error; the decision can be retried on Applications. */ }
   });
   document.addEventListener('visibilitychange', maybePromptApplication);

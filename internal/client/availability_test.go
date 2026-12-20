@@ -40,7 +40,7 @@ func TestVPNDialFailureKeepsProtectedRoute(t *testing.T) {
 		t.Fatal("failure notifications spammed", c.Events.List())
 	}
 	for key := range c.vpnFailures {
-		c.vpnFailures[key] = time.Now().Add(-time.Second)
+		c.vpnFailures[key] = vpnFailure{Time: time.Now().Add(-time.Second), route: c.vpnFailures[key].route}
 	}
 	if c.routeLocked("127.0.0.1", app.ID) != policy.VPN {
 		t.Fatal("VPN never retried")
@@ -76,7 +76,7 @@ func TestVPNFailureIsScopedToEndpointProtocolAndApplication(t *testing.T) {
 			t.Fatal("another flow hid the failed endpoint")
 		}
 	}
-	c.vpnFailures[failed] = time.Now().Add(-time.Second)
+	c.vpnFailures[failed] = vpnFailure{Time: time.Now().Add(-time.Second), route: c.vpnFailures[failed].route}
 	if c.routeFlowLocked(failed) != policy.AppVPN {
 		t.Fatal("failed endpoint did not retry VPN after cooldown")
 	}

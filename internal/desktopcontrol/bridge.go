@@ -23,6 +23,7 @@ const maxPending = 16
 
 var actions = map[string]string{
 	"settings-session": "Разрешить управление настройками VPN",
+	"secondary-vpn":    "Изменить профиль второго VPN",
 	"bootstrap":        "Изменить сервер VPN", "login": "Войти в аккаунт", "register": "Создать аккаунт", "pair/claim": "Привязать устройство",
 	"rules": "Изменить разрешение адреса", "dismiss": "Изменить прямой маршрут", "pair": "Создать код привязки", "revoke": "Отозвать устройство",
 	"applications": "Изменить разрешение приложения", "vpn": "Переключить VPN", "traffic-mode": "Изменить режим трафика", "access-key/rotate": "Заменить ключ аккаунта",

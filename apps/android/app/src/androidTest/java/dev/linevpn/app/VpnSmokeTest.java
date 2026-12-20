@@ -11,6 +11,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.Bundle;
+import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.util.Log;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -28,6 +30,32 @@ public class VpnSmokeTest {
     private static final String PROBE_BODY = "linevpn-native-ok";
     private android.app.Instrumentation getInstrumentation() { return InstrumentationRegistry.getInstrumentation(); }
     private Network vpnNetwork;
+    private void assertLoopbackOwners(String signedID) throws Exception {
+        android.content.Context context = getInstrumentation().getTargetContext();
+        ApplicationResolver resolver = new ApplicationResolver(context);
+        java.util.concurrent.ArrayBlockingQueue<Bundle> replies = new java.util.concurrent.ArrayBlockingQueue<>(1);
+        Intent probe = new Intent().setComponent(new android.content.ComponentName(
+                getInstrumentation().getContext().getPackageName(), "dev.linevpn.app.ScopeProbeReceiver"));
+        probe.putExtra("loopback", new ResultReceiver(null) {
+            @Override protected void onReceiveResult(int code, Bundle ports) { replies.offer(ports); }
+        });
+        context.sendBroadcast(probe);
+        Bundle ports = replies.poll(5, TimeUnit.SECONDS);
+        assertNotNull("Companion fixture did not open its loopback sockets", ports);
+        String local = "127.0.0.1";
+        try (Socket control = new Socket(Proxy.NO_PROXY); DatagramSocket data = new DatagramSocket()) {
+            control.connect(new InetSocketAddress(local, ports.getInt("tcp")), 2000);
+            data.connect(InetAddress.getByName(local), ports.getInt("udp"));
+            // Same reverse tuple as the Go SOCKS5 handshake, before sending any bytes.
+            String tcp = resolver.resolve("tcp", local, control.getPort(), local, control.getLocalPort());
+            String udp = resolver.resolve("udp", local, data.getPort(), local, data.getLocalPort());
+            assertFalse("Android could not identify the TCP listener's owner", tcp.isEmpty());
+            assertFalse("Android could not identify the UDP relay's owner", udp.isEmpty());
+            assertEquals(signedID, new JSONObject(tcp).getString("id"));
+            assertEquals(signedID, new JSONObject(udp).getString("id"));
+        }
+    }
+
     private JSONObject probeOtherApplication() throws Exception {
         CountDownLatch ready = new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<String> result = new java.util.concurrent.atomic.AtomicReference<>();
@@ -311,6 +339,14 @@ public class VpnSmokeTest {
         throw new AssertionError("Client DOM loaded but its visible WebView remained blank");
     }
     @Test public void testNativeTunnelDNSAndFailClosedApproval() throws Exception {
+        NativeNotifications notices = NativeNotifications.INSTANCE;
+        assertTrue("Lockdown warning missing for excluded applications",
+                notices.coverageText(true, "selective").contains("приложений вне VPN"));
+        assertFalse("Dual mode captures every application",
+                notices.coverageText(true, "dual").contains("приложений вне VPN"));
+        assertEquals(notices.coverageText(true, "all"), notices.coverageText(true, "dual"));
+        assertTrue("Process death still matters without lockdown",
+                notices.coverageText(false, "dual").contains("при остановке"));
         ConnectivityManager connectivity = getInstrumentation().getTargetContext().getSystemService(ConnectivityManager.class);
         awaitHostBeforeVPN(connectivity);
         Intent intent = new Intent(getInstrumentation().getTargetContext(), MainActivity.class);
@@ -375,6 +411,7 @@ public class VpnSmokeTest {
         JSONObject fullProbe = probeOtherApplication();
         assertTrue("Full mode omitted an unapproved app", fullProbe.getBoolean("vpn"));
         assertFalse("Full mode leaked directly", fullProbe.has("body"));
+        assertLoopbackOwners(otherID);
         request(base+"local/traffic-mode",token,"{\"mode\":\"selective\"}");
         assertExcludedApplication();
         awaitVPNNetwork(connectivity, true);

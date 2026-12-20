@@ -7,7 +7,7 @@ const base = 'https://127.0.0.1:17891';
 const https=require('node:https');
 const {X509Certificate}=require('node:crypto');
 const settingsActions = new Set(['rules','dismiss','applications','vpn','traffic-mode']);
-const accountActions = new Set(['bootstrap','login','register','pair/claim','pair','revoke','access-key/rotate']);
+const accountActions = new Set(['bootstrap','login','register','pair/claim','pair','revoke','secondary-vpn','access-key/rotate']);
 const ticketPattern = /^[A-Za-z0-9_-]{43}$/;
 
 // Only an opaque request ID is placed in process arguments. Credentials, server

@@ -67,7 +67,7 @@ func TestRecoveryIsScopedAndFailureMemoryIsBounded(t *testing.T) {
 		t.Fatal("unbounded failed peer cache")
 	}
 	for key := range c.vpnFailures {
-		c.vpnFailures[key] = time.Now().Add(-time.Second)
+		c.vpnFailures[key] = vpnFailure{Time: time.Now().Add(-time.Second), route: c.vpnFailures[key].route}
 	}
 	c.recoverVPNLocked(flowKey{})
 	if len(c.vpnFailures) != 1000 || !c.vpnFailed {

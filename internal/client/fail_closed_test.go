@@ -59,7 +59,7 @@ func TestProtectedOutagesNeverOpenDirectSockets(t *testing.T) {
 					}
 					// Failure expiry/eviction is only diagnostic; it cannot allow egress.
 					for key := range c.vpnFailures {
-						c.vpnFailures[key] = time.Now().Add(-time.Hour)
+						c.vpnFailures[key] = vpnFailure{Time: time.Now().Add(-time.Hour), route: c.vpnFailures[key].route}
 					}
 					c.recoverVPNLocked(flowKey{})
 					_, _ = c.dialApplication(context.Background(), network, target, 443, app)

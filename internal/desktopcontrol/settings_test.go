@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jEUGENEdev/vpn/internal/secure"
 )
 
 func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
@@ -60,7 +62,7 @@ func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
 			t.Fatal("grant rejected", action)
 		}
 	}
-	for _, action := range []string{"bootstrap", "login", "register", "pair/claim", "access-key/rotate", "pair", "revoke", "settings-session", "../vpn"} {
+	for _, action := range []string{"bootstrap", "secondary-vpn", "login", "register", "pair/claim", "access-key/rotate", "pair", "revoke", "settings-session", "../vpn"} {
 		if doRequest(h, "POST", settingsPrefix+action, token, "{}").Code != 403 {
 			t.Fatal("grant authorized account or unknown command", action)
 		}
@@ -97,5 +99,35 @@ func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
 	}
 	if doRequest(h, "POST", path, token, "{}").Code != 401 || calls.Load() != 7 {
 		t.Fatal("grant accepted after reinstall")
+	}
+}
+
+func TestSecondaryVPNConfirmation(t *testing.T) {
+	id, key := secure.UUID(), secure.Token()
+	uri := "vless://" + id + "@1.1.1.1:443?security=reality&type=xhttp&pbk=" + key + "&sni=example.com&sid=1234&path=%2Fsecret"
+	raw, _ := json.Marshal(map[string]any{"uri": uri, "confirm": true})
+	s, err := Description("secondary-vpn", raw, "https://vpn.example", nil)
+	if err != nil || !strings.Contains(s, "1.1.1.1:443") || strings.Contains(s, id) || strings.Contains(s, key) || strings.Contains(s, "secret") {
+		t.Fatal("confirmation must name the new endpoint without revealing the profile", err)
+	}
+	if _, err := Description("secondary-vpn", []byte(`{"uri":"invalid","confirm":true}`), "", nil); err == nil {
+		t.Fatal("invalid import accepted")
+	}
+	if _, err := Description("traffic-mode", []byte(`{"mode":"dual"}`), "", nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCompanionConfirmationShowsBothEndpointsAndSelectedExecutable(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	raw, _ := json.Marshal(map[string]any{"confirm": true, "app_id": id, "port": 1080, "endpoint": "1.1.1.1:443"})
+	s, err := Description("secondary-vpn", raw, "https://vpn.example", func(selected string) string {
+		if selected != id {
+			t.Fatal("displayed wrong process")
+		}
+		return "/fixture/backend"
+	})
+	if err != nil || !strings.Contains(s, "127.0.0.1:1080") || !strings.Contains(s, "1.1.1.1:443") || !strings.Contains(s, "/fixture/backend") || !strings.Contains(s, id) {
+		t.Fatal("missing confirmation target", err)
 	}
 }

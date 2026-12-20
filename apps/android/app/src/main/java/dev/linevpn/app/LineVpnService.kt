@@ -64,9 +64,7 @@ class LineVpnService : VpnService() {
                 snapshot.optBoolean("partial_outage") -> "Сбой части VPN-соединений. Прямое подключение для них запрещено."
                 snapshot.optBoolean("protection_blocked") -> "VPN недоступен. Защищённые соединения ожидают восстановления."
                 snapshot.optBoolean("sync_pending") -> "Не удалось обновить правила. Работающие VPN-соединения сохранены."
-                isLockdownEnabled && snapshot.optString("traffic_mode") != "all" -> "Android блокирует интернет у приложений вне VPN. Проверьте системную блокировку без VPN."
-                !isLockdownEnabled -> "VPN работает. Защита при остановке зависит от системной блокировки Android."
-                else -> "VPN работает. При сбое защищённые соединения блокируются."
+                else -> NativeNotifications.coverageText(isLockdownEnabled, snapshot.optString("traffic_mode", "selective"))
             }
 
             getSystemService(NotificationManager::class.java).notify(1, notification(text))
@@ -178,6 +176,12 @@ class LineVpnService : VpnService() {
 }
 
 object NativeNotifications {
+    fun coverageText(lockdown: Boolean, mode: String): String = when {
+        !lockdown -> "VPN работает. Защита при остановке зависит от системной блокировки Android."
+        mode == "selective" -> "Android блокирует интернет у приложений вне VPN. Проверьте системную блокировку без VPN."
+        else -> "VPN работает. При сбое защищённые соединения блокируются."
+    }
+
     fun show(context: android.content.Context, kind: String, title: String, message: String) {
         val prefs = context.getSharedPreferences("notices", 0)
         val now = System.currentTimeMillis()

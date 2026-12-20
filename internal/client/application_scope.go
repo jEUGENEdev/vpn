@@ -29,7 +29,7 @@ func applicationScope(mode string, apps map[string]model.Application, installed 
 		}
 	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].ID < selected[j].ID })
-	return mode == TrafficAll, selected
+	return mode == TrafficAll || mode == TrafficDual, selected
 }
 
 func (c *Client) ApplicationScope() (bool, []model.ApplicationInfo) {
@@ -232,7 +232,7 @@ func (c *Client) updateInstalledApplications(installed []model.ApplicationInfo, 
 	if !full {
 		_, before := applicationScope(mode, c.apps, c.appInventory)
 		_, after := applicationScope(mode, next, inventory)
-		if mode == TrafficAll || slices.Equal(before, after) {
+		if mode == TrafficAll || mode == TrafficDual || slices.Equal(before, after) {
 			// A catalogue-only selection works offline and leaves live flows alone.
 			err := c.saveInventoryLocked(next, inventory)
 			c.mu.Unlock()
