@@ -23,6 +23,8 @@ const maxPending = 16
 
 var actions = map[string]string{
 	"settings-session": "Разрешить управление настройками VPN",
+	"logout":           "Выйти и удалить профиль и ключи с этого устройства",
+	"secondary-vpn":    "Изменить профиль второго VPN",
 	"bootstrap":        "Изменить сервер VPN", "login": "Войти в аккаунт", "register": "Создать аккаунт", "pair/claim": "Привязать устройство",
 	"rules": "Изменить разрешение адреса", "dismiss": "Изменить прямой маршрут", "pair": "Создать код привязки", "revoke": "Отозвать устройство",
 	"applications": "Изменить разрешение приложения", "vpn": "Переключить VPN", "traffic-mode": "Изменить режим трафика", "access-key/rotate": "Заменить ключ аккаунта",
@@ -44,6 +46,7 @@ type ticket struct {
 // Bridge holds immutable, short-lived proposals. Possession of a status token,
 // proposal ID, or result receipt never authorizes execution.
 type Bridge struct {
+	commitMu                sync.RWMutex // serialize approved changes with grant use during logout
 	mu                      sync.Mutex
 	pending                 map[string]*ticket
 	readToken, controlToken string
@@ -159,6 +162,10 @@ func (b *Bridge) Privileged() http.Handler {
 			return
 		}
 		id := r.URL.Query().Get("id")
+		if r.Method == http.MethodPost && r.URL.Path == "/commit" {
+			b.commitMu.Lock()
+			defer b.commitMu.Unlock()
+		}
 		b.mu.Lock()
 		b.pruneLocked()
 		t := b.pending[id]
@@ -209,6 +216,15 @@ func (b *Bridge) Privileged() http.Handler {
 			reply(w, 200, map[string]bool{"ok": true})
 			return
 		}
+		if t.Action == "logout" {
+			if err := b.settingsKey.rotate(); err != nil {
+				t.Status = http.StatusServiceUnavailable
+				t.Result = json.RawMessage(`{"error":"Не удалось завершить сеансы управления. Повторите выход."}`)
+				b.mu.Unlock()
+				reply(w, 200, map[string]bool{"ok": true})
+				return
+			}
+		}
 		// Consume before any side effect; concurrent approval/replay cannot execute twice.
 		b.mu.Unlock()
 		req, _ := http.NewRequestWithContext(r.Context(), "POST", "http://localhost/local/"+t.Action, bytes.NewReader(t.Data))
@@ -223,6 +239,12 @@ func (b *Bridge) Privileged() http.Handler {
 		b.mu.Lock()
 		t.Status = out.Code
 		t.Result = append([]byte(nil), result...)
+		if t.Action == "logout" && t.Status == http.StatusOK {
+			// Old proposals can contain login secrets and one-time keys.
+			// Only the logout receipt may outlive the previous profile.
+			clear(b.pending)
+			b.pending[id] = t
+		}
 		b.mu.Unlock()
 		// Never reveal registration keys/results to the helper or its command output.
 		reply(w, 200, map[string]bool{"ok": true})

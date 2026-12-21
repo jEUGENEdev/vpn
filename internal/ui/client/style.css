@@ -155,7 +155,7 @@ input:disabled { opacity: .65; }
 .auth-tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); gap: 8px; margin: 24px 0 16px; }
 .auth-tabs button { flex: 1 1 auto; min-height: 44px; background: transparent; color: var(--muted); padding: 10px 8px; font-size: .875rem; border-bottom: 2px solid transparent; }
 .auth-tabs .selected { border-color: var(--accent-ink); color: var(--accent-ink); }
-#auth-submit { margin-top: 16px; }
+#auth-submit, #setup-logout { margin-top: 16px; }
 #guard-warning { margin-bottom: 20px; border-inline-start: 4px solid var(--focus); }
 #guard-warning button { margin-top: 16px; }
 .toast { position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); background: #26304c; color: #fff; box-shadow: 0 8px 30px #15224033; padding: 16px 20px; border-radius: 12px; font-size: .9375rem; z-index: 99; width: max-content; max-width: min(560px, calc(100% - 32px)); max-height: 40vh; overflow: auto; overflow-wrap: anywhere; }
@@ -282,7 +282,7 @@ dialog p { font-size: .9375rem; color: var(--muted); line-height: 1.65; }
 #issued-key { font-family: monospace; font-size: 1rem; }
 #key-result { max-width: 560px; }
 #key-result p { overflow-wrap: anywhere; }
-#device-choice { width: 100%; min-width: 0; min-height: 44px; padding: 12px; border-radius: 12px; border: 1px solid var(--input-line); background: var(--card); color: var(--ink); font: inherit; }
+#device-choice, #secondary-app { width: 100%; min-width: 0; min-height: 44px; padding: 12px; border-radius: 12px; border: 1px solid var(--input-line); background: var(--card); color: var(--ink); font: inherit; }
 @media (max-width: 600px) {
   header { align-items: flex-start; flex-wrap: wrap; gap: 14px; }
   .header-controls { width: 100%; justify-content: space-between; }
@@ -292,3 +292,6 @@ dialog p { font-size: .9375rem; color: var(--muted); line-height: 1.65; }
 .vpn-issues-list{max-height:12rem;overflow:auto;padding-left:1.25rem;font-size:.85rem;overflow-wrap:anywhere}.vpn-issues-list li{margin:.5rem 0}
 
 .traffic-mode-panel{margin:0 0 20px;padding:20px;display:grid;grid-template-columns:minmax(0,1fr);gap:10px}.traffic-mode-panel label{font-weight:700}.traffic-mode-panel select{width:100%;max-width:100%;min-width:0}.traffic-mode-panel p{margin:0}
+#secondary-dialog .auth-tabs { margin-block: 12px; }
+#secondary-dialog #secondary-scope { font-size: .875rem; color: var(--ink); margin-top: 16px; }
+#secondary-warning, #secondary-empty { color: var(--danger); }

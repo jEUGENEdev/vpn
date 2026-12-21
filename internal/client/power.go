@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"github.com/jEUGENEdev/vpn/internal/secure"
+	"github.com/jEUGENEdev/vpn/internal/transport"
 )
 
 // ErrNetworkRestart means a fresh native service will apply the persisted mode.
@@ -80,13 +81,23 @@ func (c *Client) setVPNEnabled(enabled bool) error {
 	c.mu.Lock()
 	next := c.config
 	next.Disabled = !enabled
+	var secondary *transport.Runtime
+	if enabled {
+		var err error
+		if secondary, err = next.openSecondary(); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+	}
 	raw, err := json.Marshal(next)
+	if err == nil {
+		err = secure.Save(filepath.Join(c.dir, "profile.json"), raw)
+	}
 	if err != nil {
 		c.mu.Unlock()
-		return err
-	}
-	if err = secure.Save(filepath.Join(c.dir, "profile.json"), raw); err != nil {
-		c.mu.Unlock()
+		if secondary != nil {
+			secondary.Close()
+		}
 		return err
 	}
 	c.config = next
@@ -100,6 +111,7 @@ func (c *Client) setVPNEnabled(enabled bool) error {
 	}
 	c.vpn.Close()
 	c.appVPN.Close()
+	c.replaceSecondaryLocked(secondary)
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}

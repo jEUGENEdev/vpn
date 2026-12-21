@@ -72,7 +72,7 @@ prepare_source() {
     [[ -f "$LINEVPN_SERVER_BUNDLE" ]] || { fail 'Cannot read LINEVPN_SERVER_BUNDLE.'; return 1; }
     cp -- "$LINEVPN_SERVER_BUNDLE" "$linevpn_tmp/source.tar.gz"
   else
-    printf '%s\n' 'Building server binaries locally (Go 1.27.4), before contacting the VPS.'
+    printf '%s\n' 'Building server binaries locally (Go 1.27.5), before contacting the VPS.'
     bash "$linevpn_root/scripts/package-server.sh"
     cp -- "$linevpn_root/build/linevpn-server-bundle.tar.gz" "$linevpn_tmp/source.tar.gz"
   fi
@@ -110,7 +110,7 @@ main() {
       'Alternatively set VPS_HOST, VPS_USERNAME, VPS_PASSWORD, VPN_ADMIN_PASSWORD.' \
       'Optional: VPS_PORT (22), VPS_IDENTITY_FILE, VPS_HOST_FINGERPRINT=SHA256:...' \
       'Set VPS_PASSWORD to an empty string for SSH keys with passwordless sudo.' \
-      'Requires Python 3.11+ and Go 1.27.4 locally, or LINEVPN_SERVER_BUNDLE from CI.'
+      'Requires Python 3.11+ and Go 1.27.5 locally, or LINEVPN_SERVER_BUNDLE from CI.'
     return
   fi
   [[ $# == 0 ]] || { fail 'Use prompts or environment variables, not password arguments.'; return 1; }

@@ -12,6 +12,14 @@ if(!state.device?.name&&!input.device_id&&!input.new_device){res.end(JSON.string
 state.account_id='test-account';state.status='ready';state.auth_required=false;state.login='eugene';state.device_id=input.device_id||'new-current';
 if(!state.devices.some(d=>d.id===state.device_id))state.devices.push({id:state.device_id,name:state.device.name||'Mac · current',platform:state.device.platform,expires:'2027-02-01'});
 res.end(JSON.stringify({ok:true}));return}
+if(req.url==='/local/pair'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({code:'pair-test'}));return}
+if(req.url==='/local/logout'){
+  if(state.vpn_enabled!==false||state.power_transition||JSON.parse(data).confirm!==true)throw Error('logout before confirmed VPN off');
+  const device=state.device;
+  for(const key of Object.keys(state))delete state[key];
+  Object.assign(state,{device,status:'disabled',vpn_enabled:false,account_id:'',server:'',devices:[],rules:[]});
+  res.setHeader('Content-Type','application/json');res.end(JSON.stringify(state));return;
+}
 if(req.url==='/local/revoke'){const input=JSON.parse(data);state.devices=state.devices.filter(d=>d.id!==input.id);if(input.id===state.device_id)state.status='auth_required'}
 if(req.url==='/local/applications'){const body=JSON.parse(data);const application=state.applications.find(a=>a.id===body.id);if(!application)throw Error('unknown app');application.decision=body.decision;state.pending_applications=state.pending_applications.filter(a=>a.id!==body.id);state.app_tunnel=state.applications.some(a=>a.decision==='trusted')}if(req.url==='/local/dismiss'){const body=JSON.parse(data);state.request_groups=(state.request_groups||[]).filter(g=>g.target!==body.target)}if(req.url==='/local/rules'){const body=JSON.parse(data);if(body.action==='approve'){state.rules.push(body.target);state.requests=[]}else state.rules=state.rules.filter(x=>x!==body.target);state.revision++}res.setHeader('Content-Type','application/json');res.end(JSON.stringify(['/local/state','/local/vpn','/local/traffic-mode'].includes(req.url)?state:{ok:true}));return}const file=req.url.startsWith('/admin/')?path.join(root,'../admin',req.url==='/admin/'?'index.html':req.url.slice(7)):path.join(root,req.url==='/'?'index.html':req.url);res.setHeader('Content-Type',file.endsWith('.css')?'text/css':file.endsWith('.js')?'text/javascript':'text/html');res.end(fs.readFileSync(file))});
 (async()=>{await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||undefined,headless:true,args:['--no-sandbox']});const page=await browser.newPage({viewport:{width:1440,height:1000}});const errors=[];page.on('pageerror',e=>errors.push(e.message));await page.goto(`http://127.0.0.1:${server.address().port}/#token=ui-test`);await page.locator('#dashboard').waitFor({state:'visible'});await page.screenshot({path:'build/ui-desktop.png',fullPage:true});await page.getByRole('button',{name:'Разобрать запросы'}).click();await page.locator('#requests-list').getByRole('button',{name:'Разрешить VPN'}).click();await page.locator('#confirm').getByRole('button',{name:'Подтвердить'}).click();await page.waitForFunction(()=>document.getElementById('approved-count').textContent==='4');await page.locator('[data-view="rules"]').click();await page.locator('#rule-input').fill('<img src=x onerror=alert(1)>.example.com');await page.locator('#rule-form .primary').click();if(await page.locator('#confirm img').count())throw Error('HTML injection');await page.getByRole('button',{name:'Отмена',exact:true}).click();await page.locator('[data-view="overview"]').click();await page.setViewportSize({width:390,height:844});await page.screenshot({path:'build/ui-android.png',fullPage:true});if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('mobile overflow');await page.locator('#theme').click();await page.screenshot({path:'build/ui-dark.png',fullPage:true});await testTrafficMode(page);await testPower(page);await testDevices(page);await testTraffic(page);await testClientLayout(page,state);await testListSearch(page);await page.setViewportSize({width:1440,height:1000});await page.goto(`http://127.0.0.1:${server.address().port}/admin/`);await page.locator('#password').fill('test-only-password');await page.getByRole('button',{name:'Войти →',exact:true}).click();await page.locator('#content').waitFor({state:'visible'});await page.screenshot({path:'build/ui-admin.png',fullPage:true});await page.getByRole('button',{name:'Одобрить ↗',exact:true}).click();await page.locator('#confirm').getByRole('button',{name:'Подтвердить'}).click();await page.waitForFunction(()=>document.getElementById('pending-count').textContent==='0');if(admin.accounts[0].status!=='active')throw Error('admin approval failed');if((await page.locator('#accounts').innerText()).includes('never-show-user-choice.example')||await page.locator('.admin-rules').count())throw Error('admin displayed user policy');await testAdminProfile(page);await testAdminSearch(page);await testKeyAuth(page);if(errors.length)throw Error(errors.join('\n'));await browser.close();server.close();console.log('UI approval, stable grouped traffic, application consent, exports and responsive layout checks passed')})().catch(e=>{console.error(e);server.close();process.exit(1)});
@@ -327,6 +335,69 @@ async function testKeyAuth(page) {
   await page.locator('#access-key').fill(issuedKey);await page.locator('#auth-submit').click();
   await page.locator('#dashboard').waitFor({state:'visible'});
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('key auth mobile overflow');
+  await testLogout(page);
+}
+
+async function testLogout(page) {
+  const exit=page.getByRole('button',{name:'Выйти и удалить ключ',exact:true});
+  const confirm=page.locator('#confirm [value="ok"]');
+  const before=clientCalls.length;
+  const changes=()=>clientCalls.slice(before).filter(c=>c.path!=='/local/state').map(c=>c.path).join(',');
+  await page.locator('[data-view="devices"]').click();
+  if(!await exit.isVisible())throw Error('no local logout for a connected device');
+  await page.locator('#devices-search').fill('old-device');
+  await page.locator('.profile-update summary').click();
+  await page.locator('#replacement-profile').fill(bootstrapProfile);
+  await page.locator('#pair-device').click();
+  await page.locator('#pair-result').waitFor({state:'visible'});
+  await exit.click();
+  const warning=await page.locator('#confirm-description').textContent();
+  if(!warning.includes('напрямую')||!warning.includes('второго VPN'))throw Error('logout omitted traffic or secondary profile warning');
+  await page.locator('#confirm [value="cancel"]').click();
+  if(changes()!=='/local/pair'||!state.vpn_enabled)throw Error('cancelled logout changed state');
+  await page.route('**/local/vpn',route=>{
+    // The intent is already saved even if the native network cleanup fails.
+    Object.assign(state,{vpn_enabled:false,power_error:'Не удалось выключить VPN',status:'network_error'});
+    return route.fulfill({status:400,json:{error:state.power_error}});
+  },{times:1});
+  await exit.click();await confirm.click();
+  await page.locator('#toast').getByText('Не удалось выключить VPN').waitFor();
+  await page.waitForFunction(()=>document.getElementById('vpn-toggle').textContent==='Повторить выключение');
+  if(changes()!=='/local/pair'||!await exit.isVisible())throw Error('logout continued after failed VPN off');
+  // A desktop service restart must finish before the account command is submitted.
+  await page.route('**/local/vpn',async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:{...await response.json(),power_transition:true}});
+  },{times:1});
+  await exit.click();await confirm.click();
+  await page.waitForFunction(()=>document.getElementById('vpn-toggle').textContent==='Включить VPN'&&!document.getElementById('setup').hidden);
+  if(changes()!=='/local/pair,/local/vpn,/local/logout')throw Error('unexpected logout commands: '+changes());
+  const calls=clientCalls.slice(before).map(c=>c.path);
+  if(!calls.slice(calls.indexOf('/local/vpn')+1,calls.indexOf('/local/logout')).includes('/local/state'))throw Error('logout skipped VPN restart check');
+  if(await exit.isVisible()||await page.locator('#tab-register').isDisabled()||await page.locator('#tab-pair').isDisabled())throw Error('account still bound');
+  if(await page.locator('#replacement-profile').inputValue()||await page.locator('#devices-search').inputValue()||
+     (await page.locator('#pair-result').textContent()).trim()||await page.locator('#devices-list [data-key]').count()||
+     await page.locator('#account-chip').textContent()==='eugene')throw Error('previous profile still in UI');
+
+  // An imported profile, including a revoked session, must be removable without signing back in.
+  state.server='https://192.0.2.10:8443';
+  await page.evaluate(()=>update());
+  if(!await exit.isVisible())throw Error('imported server cannot be removed before login');
+  state.account_id='old';state.auth_required=true;
+  await page.evaluate(()=>update());
+  await page.locator('#access-key').fill(issuedKey);
+  await page.route('**/local/logout',route=>route.fulfill({status:403,json:{error:'Выход отменён'}}),{times:1});
+  await exit.click();await confirm.click();
+  await page.locator('#toast').getByText('Выход отменён').waitFor();
+  if(!await page.locator('#tab-register').isDisabled())throw Error('failed logout allowed account replacement');
+  // The service can commit before the renderer receives the response.
+  await page.route('**/local/logout',async route=>{
+    await route.fetch();
+    await route.abort();
+  },{times:1});
+  await exit.click();await confirm.click();
+  await page.waitForFunction(()=>document.getElementById('vpn-toggle').textContent==='Включить VPN'&&!document.getElementById('tab-register').disabled);
+  if(await page.locator('#access-key').inputValue()||changes()!=='/local/pair,/local/vpn,/local/logout,/local/logout')throw Error('revoked profile cleanup failed');
 }
 
 async function testDevices(page) {

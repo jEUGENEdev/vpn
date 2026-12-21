@@ -111,7 +111,7 @@ func (c *Client) addDesktopApplication(info model.ApplicationInfo) (model.Applic
 	}
 	c.apps = next
 	if app.Decision != "pending" {
-		c.routeEpoch++
+		c.invalidateApplicationFlowsLocked(info.ID)
 	}
 	return app, nil
 }
@@ -146,6 +146,9 @@ func (c *Client) observeLocked(target string, app model.ApplicationInfo, now tim
 			a = model.Application{ApplicationInfo: app, Decision: "pending", FirstSeen: now, LastSeen: now, Target: target}
 			a.Decision, a.SyncConfirmed = c.restoredApplicationDecisionLocked(app)
 			c.apps[app.ID] = a
+			if a.Decision == "trusted" && c.config.TrafficMode == TrafficDual {
+				c.invalidateApplicationFlowsLocked(app.ID)
+			}
 			_ = c.saveApplications(c.apps)
 		} else if exists {
 			a.LastSeen = now
@@ -216,6 +219,22 @@ func (c *Client) routeLocked(target, appID string) policy.Route {
 		}
 		return policy.AppVPN
 	}
+	// Only the selective direct branch can use the second provider. Never
+	// send primary denials, protected addresses or trusted apps to it.
+	if c.config.TrafficMode == TrafficDual {
+		if c.powerPending || c.powerError != "" || !c.secondaryAvailableLocked() {
+			return policy.Block
+		}
+		// An unknown source might be a trusted app. Do not disclose its
+		// destination to a different provider when owner lookup fails.
+		if appID == "" && c.needsApplicationTunnelLocked() {
+			return policy.Block
+		}
+		if p := c.config.External; p != nil && (appID == "" || appID == p.AppID) {
+			return policy.Block
+		}
+		return policy.Secondary
+	}
 	return route
 }
 
@@ -225,7 +244,7 @@ func (c *Client) applicationAllowedLocked(appID string) bool {
 }
 
 func (c *Client) wantsVPNLocked(target, appID string) bool {
-	return !c.config.Disabled && (c.config.TrafficMode == TrafficAll || policy.Approved(c.effectiveRules(), target) || c.apps[appID].Decision == "trusted")
+	return !c.config.Disabled && (c.config.TrafficMode == TrafficAll || c.config.TrafficMode == TrafficDual || policy.Approved(c.effectiveRules(), target) || c.apps[appID].Decision == "trusted")
 }
 func (c *Client) needsApplicationTunnelLocked() bool {
 	if c.config.TrafficMode == TrafficAll {
@@ -269,6 +288,10 @@ func (c *Client) applicationAction(ctx context.Context, data any) (any, error) {
 	c.change.Lock()
 	defer c.change.Unlock()
 	c.mu.Lock()
+	if p := c.config.External; c.config.TrafficMode == TrafficDual && p != nil && id == p.AppID && decision == "trusted" {
+		c.mu.Unlock()
+		return nil, errors.New("клиент второго VPN нельзя одновременно направлять через «Сеть»")
+	}
 	app, ok := c.apps[id]
 	if !ok {
 		c.mu.Unlock()
@@ -294,13 +317,7 @@ func (c *Client) applicationAction(ctx context.Context, data any) (any, error) {
 		return nil, errors.Join(err, c.applyApplicationScope())
 	}
 	c.apps = next
-	c.routeEpoch++
-	for conn, flow := range c.active {
-		if flow.AppID == id {
-			delete(c.active, conn)
-			conn.Close()
-		}
-	}
+	c.invalidateApplicationFlowsLocked(id)
 	c.mu.Unlock()
 	if err := c.applyApplicationScope(); err != nil {
 		return nil, err
@@ -314,6 +331,20 @@ func (c *Client) applicationAction(ctx context.Context, data any) (any, error) {
 	}
 	return map[string]bool{"ok": true}, nil
 }
+
+// With a new trust grant a previously unidentified flow may also belong
+// to this app. Retire it before the second provider receives more data.
+func (c *Client) invalidateApplicationFlowsLocked(id string) {
+	c.routeEpoch++
+	trusted := c.apps[id].Decision == "trusted"
+	for conn, flow := range c.active {
+		if flow.AppID == id || (trusted && flow.AppID == "" && flow.Route == policy.Secondary) {
+			delete(c.active, conn)
+			conn.Close()
+		}
+	}
+}
+
 func (c *Client) applicationSnapshotLocked() ([]model.Application, []model.Application) {
 	apps := make([]model.Application, 0, len(c.apps))
 	pending := []model.Application{}

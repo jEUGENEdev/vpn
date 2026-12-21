@@ -28,13 +28,15 @@ import (
 )
 
 type Config struct {
-	Disabled     bool          `json:"vpn_disabled,omitempty"`
-	TrafficMode  string        `json:"traffic_mode,omitempty"`
-	BootstrapKey string        `json:"bootstrap_key,omitempty"`
-	Pinned       []string      `json:"pending_protection,omitempty"`
-	API          string        `json:"api"`
-	Pin          string        `json:"pin"`
-	Profile      model.Profile `json:"profile"`
+	External     *transport.Companion   `json:"secondary_external,omitempty"`
+	Secondary    transport.SecondaryURI `json:"secondary_vpn,omitempty"`
+	Disabled     bool                   `json:"vpn_disabled,omitempty"`
+	TrafficMode  string                 `json:"traffic_mode,omitempty"`
+	BootstrapKey string                 `json:"bootstrap_key,omitempty"`
+	Pinned       []string               `json:"pending_protection,omitempty"`
+	API          string                 `json:"api"`
+	Pin          string                 `json:"pin"`
+	Profile      model.Profile          `json:"profile"`
 }
 type Client struct {
 	identity     DeviceIdentity
@@ -47,6 +49,7 @@ type Client struct {
 	http         *http.Client
 	vpn          transport.Runtime
 	appVPN       transport.Runtime
+	secondary    *transport.Runtime
 	apps         map[string]model.Application
 	appInventory map[string]bool
 	observed     map[string]*observation
@@ -66,7 +69,7 @@ type Client struct {
 	tunnel       bool
 	guard        bool
 	vpnFailed    bool
-	vpnFailures  map[flowKey]time.Time
+	vpnFailures  map[activeFlow]time.Time
 	routeEpoch   uint64
 	closed       bool
 	power        NetworkController
@@ -109,8 +112,10 @@ func New(dir string, dialer *transport.Dialer) (*Client, error) {
 			f.Close()
 			return nil, e
 		}
-		c.configureHTTP()
-		c.status = "blocked"
+		if c.config.API != "" {
+			c.configureHTTP()
+			c.status = "blocked"
+		}
 		if c.config.Profile.AccountID != "" && c.config.Profile.Token == "" {
 			c.status = "auth_required"
 		}
@@ -131,6 +136,11 @@ func New(dir string, dialer *transport.Dialer) (*Client, error) {
 		return nil, e
 	}
 	c.apps = apps
+	// Keep the TUN and recovery UI available even for a damaged secondary
+	// profile. A missing runtime blocks its traffic until the user fixes it.
+	if c.secondary, e = c.config.openSecondary(); e != nil {
+		c.secondary = nil
+	}
 	return c, nil
 }
 func (c *Client) Close() {
@@ -143,6 +153,8 @@ func (c *Client) Close() {
 	}
 	c.closed = true
 	c.status = "stopped"
+	secondary := c.secondary
+	c.secondary = nil
 	for v := range c.active {
 		delete(c.active, v)
 		v.Close()
@@ -152,6 +164,9 @@ func (c *Client) Close() {
 	c.mu.Unlock()
 	c.vpn.Close()
 	c.appVPN.Close()
+	if secondary != nil {
+		secondary.Close()
+	}
 	if client != nil {
 		client.CloseIdleConnections()
 	}
@@ -386,8 +401,7 @@ func (c *Client) applyProfile(p model.Profile, acknowledged []model.ApplicationR
 		}
 	}
 	if vpnChanged || appChanged {
-		clear(c.vpnFailures)
-		c.vpnFailed = false
+		c.clearPrimaryFailuresLocked()
 	}
 	c.config = next
 	c.routeEpoch++
@@ -441,6 +455,10 @@ func (c *Client) Sync(ctx context.Context) error {
 func (c *Client) sync(ctx context.Context, background bool) error {
 	c.change.Lock()
 	defer c.change.Unlock()
+	return c.syncLocked(ctx, background)
+}
+
+func (c *Client) syncLocked(ctx context.Context, background bool) error {
 	c.mu.RLock()
 	logged := c.config.Profile.Token != "" && !(background && c.config.Disabled && c.pendingPolicyCountLocked() == 0) && !c.powerPending && c.powerError == ""
 	c.mu.RUnlock()
@@ -578,7 +596,8 @@ func (c *Client) State() any {
 	defer c.mu.RUnlock()
 	status := c.status
 	appPending := c.needsApplicationTunnelLocked() && c.config.Profile.AppUUID == ""
-	if c.ready && (c.vpnFailed || appPending) {
+	secondaryBlocked := c.config.TrafficMode == TrafficDual && (!c.secondaryAvailableLocked() || (c.config.External != nil && c.ownerLookup == nil))
+	if c.ready && (c.vpnFailed || appPending || secondaryBlocked) {
 		status = "degraded"
 	}
 	if c.config.Disabled {
@@ -596,16 +615,29 @@ func (c *Client) State() any {
 	requests := c.requestsLocked()
 	apps, pendingApps := c.applicationSnapshotLocked()
 	rules := c.effectiveRules()
-	return map[string]any{"native_app_scope": c.appScope, "traffic_mode": c.trafficModeLocked(), "policy_sync_pending": c.pendingPolicyCountLocked(), "policy_sync_error": c.policySyncError, "vpn_issues": c.vpnIssuesLocked(), "sync_pending": c.syncPending, "device": c.identity, "status": status, "vpn_enabled": !c.config.Disabled, "fail_closed": true, "protection_blocked": !c.config.Disabled && (!c.ready || c.vpnFailed || appPending || !c.tunnel || c.powerError != ""), "partial_outage": !c.config.Disabled && c.ready && c.tunnel && (c.vpnFailed || appPending), "power_transition": c.powerPending, "power_error": c.powerError, "auth_required": c.status == "auth_required" || (c.config.Profile.AccountID != "" && c.config.Profile.Token == ""), "login": c.config.Profile.Login, "tunnel": c.tunnel, "guard": c.guard, "account_id": c.config.Profile.AccountID, "device_id": c.config.Profile.DeviceID, "server": c.config.API, "rules": rules, "rule_sources": c.ruleSourcesLocked(rules), "pending_protection": c.config.Pinned, "requests": requests, "request_groups": groupRequests(requests), "applications": apps, "pending_applications": pendingApps, "app_tunnel": c.ready && c.config.Profile.AppUUID != "", "attribution_available": c.ownerLookup != nil, "devices": c.devices, "events": c.Events.List(), "last_sync": c.lastSync, "revision": c.config.Profile.Revision}
+	return map[string]any{"secondary_external": c.config.External, "secondary_configured": c.config.Secondary != "" || c.config.External != nil, "secondary_unavailable": !c.config.Disabled && secondaryBlocked, "native_app_scope": c.appScope, "traffic_mode": c.trafficModeLocked(), "policy_sync_pending": c.pendingPolicyCountLocked(), "policy_sync_error": c.policySyncError, "vpn_issues": c.vpnIssuesLocked(), "sync_pending": c.syncPending, "device": c.identity, "status": status, "vpn_enabled": !c.config.Disabled, "fail_closed": true, "protection_blocked": !c.config.Disabled && (!c.ready || c.vpnFailed || appPending || secondaryBlocked || !c.tunnel || c.powerError != ""), "partial_outage": !c.config.Disabled && c.ready && c.tunnel && (c.vpnFailed || appPending || secondaryBlocked), "power_transition": c.powerPending, "power_error": c.powerError, "auth_required": c.status == "auth_required" || (c.config.Profile.AccountID != "" && c.config.Profile.Token == ""), "login": c.config.Profile.Login, "tunnel": c.tunnel, "guard": c.guard, "account_id": c.config.Profile.AccountID, "device_id": c.config.Profile.DeviceID, "server": c.config.API, "rules": rules, "rule_sources": c.ruleSourcesLocked(rules), "pending_protection": c.config.Pinned, "requests": requests, "request_groups": groupRequests(requests), "applications": apps, "pending_applications": pendingApps, "app_tunnel": c.ready && c.config.Profile.AppUUID != "", "attribution_available": c.ownerLookup != nil, "devices": c.devices, "events": c.Events.List(), "last_sync": c.lastSync, "revision": c.config.Profile.Revision}
 }
 func (c *Client) Action(ctx context.Context, path string, data any) (any, error) {
-	if path == "traffic-mode" {
+	if path == "logout" {
 		fields, _ := data.(map[string]any)
-		mode, _ := fields["mode"].(string)
-		if mode != TrafficSelective && mode != TrafficAll {
-			return nil, errors.New("выберите selective или all")
+		if fields["confirm"] != true {
+			return nil, errors.New("подтвердите выход и удаление локального профиля")
 		}
-		if err := c.SetTrafficMode(mode); err != nil {
+		if err := c.logout(); err != nil {
+			return nil, err
+		}
+		return c.State(), nil
+	}
+	if path == "traffic-mode" || path == "secondary-vpn" {
+		fields, _ := data.(map[string]any)
+		var err error
+		if path == "secondary-vpn" {
+			err = c.secondaryAction(fields)
+		} else {
+			mode, _ := fields["mode"].(string)
+			err = c.SetTrafficMode(mode)
+		}
+		if err != nil {
 			return nil, err
 		}
 		// Persist protection first. A failed/offline sync cannot restore direct.
@@ -633,16 +665,21 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 		}
 		return c.State(), nil
 	}
+	if path == "applications" {
+		return c.applicationAction(ctx, data)
+	}
+
+	// Keep the request and its local changes in the same account. A late
+	// remove/revoke response must not modify a new profile after logout.
+	c.change.Lock()
+	defer c.change.Unlock()
 	if path == "access-key/rotate" {
 		var out map[string]string
 		if err := c.request(ctx, "POST", "/api/access-key/rotate", data, &out); err != nil {
 			return nil, err
 		}
-		_ = c.Sync(ctx) // Our old device session is now revoked. Preserve the one-time key response.
+		_ = c.syncLocked(ctx, false) // Our old device session is now revoked. Preserve the one-time key response.
 		return out, nil
-	}
-	if path == "applications" {
-		return c.applicationAction(ctx, data)
 	}
 	if path == "rules" {
 		if fields, ok := data.(map[string]any); ok && fields["action"] == "approve" {
@@ -651,7 +688,6 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 			if e != nil {
 				return nil, e
 			}
-			c.change.Lock()
 			c.mu.Lock()
 			next := c.config
 			next.Pinned = append(append([]string{}, next.Pinned...), target)
@@ -662,14 +698,13 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 				c.config = next
 				c.routeEpoch++
 				for flow, info := range c.active {
-					if policy.Matches(target, info.Target) {
+					if policy.Matches(target, info.Target) || c.routeFlowLocked(info.key()) != info.Route {
 						delete(c.active, flow)
 						flow.Close()
 					}
 				}
 			}
 			c.mu.Unlock()
-			c.change.Unlock()
 			if e != nil {
 				return nil, e
 			}
@@ -685,7 +720,6 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 	if e == nil && path == "rules" {
 		if fields, ok := data.(map[string]any); ok && fields["action"] == "remove" {
 			target, _ := fields["target"].(string)
-			c.change.Lock()
 			c.mu.Lock()
 			next := c.config
 			next.Pinned = nil
@@ -701,13 +735,11 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 				e = err
 			}
 			c.mu.Unlock()
-			c.change.Unlock()
 		}
 	}
 	if e == nil && path == "revoke" {
 		if fields, ok := data.(map[string]any); ok {
 			id, _ := fields["id"].(string)
-			c.change.Lock()
 			c.mu.Lock()
 			kept := make([]model.Device, 0, len(c.devices))
 			for _, device := range c.devices {
@@ -719,21 +751,19 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 			if id == c.config.Profile.DeviceID {
 				saveErr := c.forgetAccessLocked()
 				c.mu.Unlock()
-				c.change.Unlock()
 				if saveErr != nil {
 					return out, fmt.Errorf("устройство удалено на сервере; не удалось очистить локальные ключи: %w", saveErr)
 				}
 				return out, nil
 			}
 			c.mu.Unlock()
-			c.change.Unlock()
 		}
 		// The deletion already committed. A later sync failure is not a failed deletion.
-		_ = c.Sync(ctx)
+		_ = c.syncLocked(ctx, false)
 		return out, nil
 	}
 	if e == nil {
-		e = c.Sync(ctx)
+		e = c.syncLocked(ctx, false)
 	}
 	return out, e
 }
@@ -769,12 +799,12 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 	c.observeLocked(target, app, time.Now())
 	key := flowKey{Target: target, AppID: app.ID, Network: network, Port: port}
 	route := c.routeFlowLocked(key)
+	secondary, external := c.secondary, c.config.External
 	protected := c.wantsVPNLocked(target, app.ID)
 	missingConsent := !c.config.Disabled && c.config.TrafficMode != TrafficAll && policy.Approved(c.effectiveRules(), target) && !c.applicationAllowedLocked(app.ID)
 	epoch := c.routeEpoch
-	c.mu.Unlock()
-	addr := net.JoinHostPort(target, fmt.Sprint(port))
 	if route == policy.Block {
+		defer c.mu.Unlock()
 		if missingConsent {
 			return nil, ErrApplicationPermission
 		}
@@ -784,14 +814,28 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 		}
 		return nil, errors.New("invalid destination")
 	}
+	c.mu.Unlock()
+	addr := net.JoinHostPort(target, fmt.Sprint(port))
 	var conn net.Conn
 	var err error
-	if route == policy.VPN {
+	switch route {
+	case policy.VPN:
 		conn, err = c.vpn.Dial(ctx, network, addr)
-	} else if route == policy.AppVPN {
+	case policy.AppVPN:
 		conn, err = c.appVPN.Dial(ctx, network, addr)
-	} else {
+	case policy.Secondary:
+		if external != nil {
+			conn, err = c.dialCompanion(ctx, external, network, addr, epoch)
+		} else {
+			conn, err = secondary.Dial(ctx, network, addr)
+		}
+	case policy.CompanionGateway:
+		// Literal, validated IP and port only. Never resolve a supplied name.
+		conn, err = c.Direct.DialContext(ctx, network, external.Endpoint.String())
+	case policy.Direct:
 		conn, err = c.Direct.DialContext(ctx, network, addr)
+	default:
+		return nil, ErrVPNUnavailable
 	}
 	if err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -802,9 +846,9 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 			c.mu.Unlock()
 			return nil, errors.New("policy changed during connection")
 		}
-		c.failVPNLocked(key)
-		c.mu.Unlock()
+		c.failVPNLocked(key.via(route))
 		c.Events.ConnectionOutage(time.Now(), "Ошибка VPN. Прямое подключение запрещено. Повторное соединение использует VPN.", target, app)
+		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %v", ErrVPNUnavailable, err)
 	}
 	if err != nil {
@@ -822,7 +866,7 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 		conn.Close()
 		return nil, errors.New("policy changed during connection")
 	}
-	c.active[conn] = activeFlow{Target: target, AppID: app.ID, Network: network, Port: port, Route: route}
+	c.active[conn] = key.via(route)
 	c.mu.Unlock()
 	return &tracked{Conn: conn, c: c, source: app}, nil
 }
@@ -873,9 +917,9 @@ func (t *tracked) reportVPNFailure(message string) {
 		t.c.mu.Unlock()
 		return
 	}
-	t.c.failVPNLocked(flow.key())
-	t.c.mu.Unlock()
+	t.c.failVPNLocked(flow)
 	t.c.Events.ConnectionOutage(time.Now(), message+" Повторная попытка также использует VPN; прямое подключение запрещено.", flow.Target, t.source)
+	t.c.mu.Unlock()
 }
 
 func (t *tracked) reportResponseTimeout() {
@@ -966,15 +1010,14 @@ func (t *tracked) Read(p []byte) (int, error) {
 		t.c.mu.Lock()
 		info, active := t.c.active[t.Conn]
 		protected := active && info.Route != policy.Direct
-		recovered := protected && t.c.ready && t.c.vpnFailed
+		recovered := protected && (t.c.ready || info.Route == policy.Secondary || info.Route == policy.CompanionGateway) && t.c.vpnFailed
 		if recovered {
-			t.c.recoverVPNLocked(info.key())
+			t.c.recoverVPNLocked(info)
 		}
-		fullyRecovered := recovered && !t.c.vpnFailed
-		t.c.mu.Unlock()
-		if fullyRecovered {
+		if recovered && !t.c.vpnFailed {
 			t.c.Events.ConnectionRecovered(time.Now(), info.Target, t.source)
 		}
+		t.c.mu.Unlock()
 	}
 	// Local deadlines, cancellation and an unused/finished TCP stream are
 	// normal lifecycle events. Xray can return EOF on an asynchronous dial

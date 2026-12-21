@@ -126,10 +126,12 @@ func Group(target string) string {
 type Route string
 
 const (
-	Direct Route = "direct"
-	VPN    Route = "vpn"
-	AppVPN Route = "app_vpn"
-	Block  Route = "blocked"
+	Direct           Route = "direct"
+	VPN              Route = "vpn"
+	AppVPN           Route = "app_vpn"
+	Secondary        Route = "secondary"
+	CompanionGateway Route = "companion_gateway"
+	Block            Route = "blocked"
 )
 
 func Decide(rules []string, target string, ready bool) Route {

@@ -24,8 +24,7 @@ type DeviceIdentity struct {
 func (c *Client) forgetAccessLocked() error {
 	c.ready = false
 	c.routeEpoch++
-	clear(c.vpnFailures)
-	c.vpnFailed = false
+	c.clearPrimaryFailuresLocked()
 	c.status = "auth_required"
 	c.config.Profile.Token = ""
 	c.config.Profile.UUID = ""
@@ -33,7 +32,7 @@ func (c *Client) forgetAccessLocked() error {
 	c.config.Profile.Status = "auth_required"
 	c.devices = nil
 	for flow, info := range c.active {
-		if info.Route != policy.Direct {
+		if info.Route == policy.VPN || info.Route == policy.AppVPN {
 			delete(c.active, flow)
 			flow.Close()
 		}

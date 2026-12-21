@@ -55,6 +55,9 @@ func TestPowerWaitsForNativeNetworkAndRetriesCleanup(t *testing.T) {
 	if state["status"] != "network_error" || state["power_error"] == "" {
 		t.Fatal(state)
 	}
+	if postLogout(c, "local", `{"confirm":true}`).Code != http.StatusBadRequest {
+		t.Fatal("logout accepted saved off intent before successful network cleanup")
+	}
 	if err = c.SetVPNEnabled(false); err != nil {
 		t.Fatal(err)
 	}

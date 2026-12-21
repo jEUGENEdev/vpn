@@ -7,7 +7,7 @@ const base = 'https://127.0.0.1:17891';
 const https=require('node:https');
 const {X509Certificate}=require('node:crypto');
 const settingsActions = new Set(['rules','dismiss','applications','vpn','traffic-mode']);
-const accountActions = new Set(['bootstrap','login','register','pair/claim','pair','revoke','access-key/rotate']);
+const accountActions = new Set(['bootstrap','login','logout','register','pair/claim','pair','revoke','secondary-vpn','access-key/rotate']);
 const ticketPattern = /^[A-Za-z0-9_-]{43}$/;
 
 // Only an opaque request ID is placed in process arguments. Credentials, server
@@ -91,7 +91,11 @@ function createControl({token, session, operatorToken, platform=process.platform
         if(!data)return null;
         action='applications/add';
       }
-      if(accountActions.has(action))return await approved(action,data);
+      if(accountActions.has(action)) {
+        // The service may commit logout even if its receipt never arrives.
+        if(action==='logout')grant=null;
+        return await approved(action,data);
+      }
       if(!grant||grant.expires_at<=Date.now()/1000) {
         const issued=await approved('settings-session',{});
         if(typeof issued?.token!=='string'||!/^[A-Za-z0-9_-]{96}$/.test(issued.token)||!Number.isSafeInteger(issued.expires_at)||issued.expires_at<=Date.now()/1000)throw Error('Неверный сеанс управления настройками');

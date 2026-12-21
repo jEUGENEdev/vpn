@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/model"
+	"github.com/jEUGENEdev/vpn/internal/policy"
 )
 
 // Android scopes the OS VPN itself, not just the upstream route. Desktop
@@ -29,7 +30,7 @@ func applicationScope(mode string, apps map[string]model.Application, installed 
 		}
 	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].ID < selected[j].ID })
-	return mode == TrafficAll, selected
+	return mode == TrafficAll || mode == TrafficDual, selected
 }
 
 func (c *Client) ApplicationScope() (bool, []model.ApplicationInfo) {
@@ -232,9 +233,21 @@ func (c *Client) updateInstalledApplications(installed []model.ApplicationInfo, 
 	if !full {
 		_, before := applicationScope(mode, c.apps, c.appInventory)
 		_, after := applicationScope(mode, next, inventory)
-		if mode == TrafficAll || slices.Equal(before, after) {
-			// A catalogue-only selection works offline and leaves live flows alone.
+		if mode == TrafficAll || mode == TrafficDual || slices.Equal(before, after) {
+			// TUN coverage can stay the same even when the proxy loses its
+			// identity or a newly installed package restores full trust.
+			available := mode == TrafficDual && c.secondaryAvailableLocked()
+			trusted := mode == TrafficDual && c.needsApplicationTunnelLocked()
 			err := c.saveInventoryLocked(next, inventory)
+			if err == nil && mode == TrafficDual && ((available && !c.secondaryAvailableLocked()) || (!trusted && c.needsApplicationTunnelLocked())) {
+				c.routeEpoch++
+				for conn, flow := range c.active {
+					if (flow.Route == policy.Secondary || flow.Route == policy.CompanionGateway) && c.routeFlowLocked(flow.key()) != flow.Route {
+						delete(c.active, conn)
+						conn.Close()
+					}
+				}
+			}
 			c.mu.Unlock()
 			return err
 		}

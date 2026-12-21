@@ -1,4 +1,5 @@
 # Local fixture tests only; no deployment or credentials are needed.
-ansible-core==2.21.6
+ansible-core==2.21.6; python_version == '3.12'
+ansible-core==2.22.1; python_version >= '3.13'
 PyYAML==6.0.4
 paramiko==5.1.0

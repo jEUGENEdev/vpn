@@ -61,7 +61,7 @@ func TestProtectedOutagesNeverOpenDirectSockets(t *testing.T) {
 					for key := range c.vpnFailures {
 						c.vpnFailures[key] = time.Now().Add(-time.Hour)
 					}
-					c.recoverVPNLocked(flowKey{})
+					c.recoverVPNLocked(activeFlow{})
 					_, _ = c.dialApplication(context.Background(), network, target, 443, app)
 					if direct.Load() != 0 {
 						t.Fatalf("leaked %d direct socket attempts", direct.Load())

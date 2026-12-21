@@ -39,19 +39,22 @@ const id='a'.repeat(43),receipt='b'.repeat(43);
 
 async function testInstallerDelegation(platform) {
  const grant='s'.repeat(96), operator='o'.repeat(43), approvals=[];
- let action, denied=false;
+ let action, denied=false, loseLogoutReceipt=false;
  const response=(body,status=200)=>({ok:status===200,status,json:async()=>body});
  const api=createControl({platform,resources:'/fixture',systemRoot:'C:\\Windows',token:'status-token',operatorToken:()=>operator,
   execute:async()=>{throw Error('unexpected administrator prompt')},
   fetchImpl:async(url,opts)=>{
    switch(new URL(url).pathname){
     case '/local/control/request':
-     action=JSON.parse(opts.body).action;return response({id,receipt});
+     action=JSON.parse(opts.body).action;
+     if(action==='logout')assert.deepEqual(JSON.parse(opts.body).data,{confirm:true});
+     return response({id,receipt});
     case '/local/control/confirm':
      assert.equal(opts.headers.Authorization,'Bearer '+operator);
      assert.deepEqual(JSON.parse(opts.body),{id,receipt});
      approvals.push(action);return response({ok:true});
     case '/local/control/result/'+id:
+     if(action==='logout'&&loseLogoutReceipt)throw Error('logout receipt lost');
      return response(denied?{status:403,body:{error:'Отменено'}}:{status:200,body:action==='settings-session'?{token:grant,expires_at:Math.floor(Date.now()/1000)+3600}:{saved:true}});
     case '/local/control/settings/rules': case '/local/control/settings/dismiss':
      assert.equal(opts.headers.Authorization,'Bearer '+grant);return response({saved:true});
@@ -60,8 +63,18 @@ async function testInstallerDelegation(platform) {
   }});
  await api('rules',{action:'approve',target:'example.com'});await api('dismiss',{target:'example.net'});
  await api('login',{access_key:'test-only'});
+ await api('secondary-vpn',{remove:true,confirm:true});
+ assert.deepEqual(await api('logout',{confirm:true}),{saved:true});
+ await api('dismiss',{target:'example.org'});
  denied=true;await assert.rejects(()=>api('revoke',{id:'other'}),/Отменено/);
- assert.deepEqual(approvals,['settings-session','login','revoke']);
+ await assert.rejects(()=>api('logout',{confirm:true}),/Отменено/);
+ assert.deepEqual(approvals,['settings-session','login','secondary-vpn','logout','settings-session','revoke','logout']);
+ denied=false;
+ await api('dismiss',{target:'example.org'});
+ loseLogoutReceipt=true;
+ await assert.rejects(()=>api('logout',{confirm:true}),/logout receipt lost/);
+ await api('dismiss',{target:'example.org'});
+ assert.deepEqual(approvals.slice(-2),['logout','settings-session'],'old grant survived a lost logout receipt');
 }
 
 async function testSettingsSession(platform) {
@@ -120,6 +133,8 @@ async function testSettingsSession(platform) {
  await assert.rejects(()=>api('../vpn',{}),/Неверная команда/);
  await api('access-key/rotate',{current_key:'fixture-secret'});
  assert.equal(staged.at(-1),'access-key/rotate','settings grant used for account keys');
+ await api('logout',{confirm:true});
+ assert.equal(staged.at(-1),'logout','settings grant used for logout');
  for(const {args} of commands)for(const secret of ['read-only',receipt,grant,'fixture-secret','trusted'])assert.ok(!args.join(' ').includes(secret),'secret or policy in command line');
  denyGrant=true;await assert.rejects(()=>api('rules',{action:'approve',target:'example.com'}));
  denyGrant=false;await api('rules',{action:'approve',target:'example.com'});

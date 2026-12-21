@@ -21,12 +21,15 @@ const settingsPrefix = "/local/control/settings/"
 
 // The service keeps this installation's signing key across network restarts.
 // A settings grant lives only in the desktop main process and expires even if copied.
-type SettingsKey struct{ secret [32]byte }
+type SettingsKey struct {
+	path   string
+	secret [32]byte
+}
 
 func loadSettingsKey(private string) (*SettingsKey, error) {
 	path := filepath.Join(private, "settings.key")
 	data, err := secure.ReadPrivateFile(path)
-	key := new(SettingsKey)
+	key := &SettingsKey{path: path}
 	if os.IsNotExist(err) {
 		rand.Read(key.secret[:])
 		return key, secure.Save(path, key.secret[:])
@@ -39,6 +42,21 @@ func loadSettingsKey(private string) (*SettingsKey, error) {
 	}
 	copy(key.secret[:], data)
 	return key, nil
+}
+
+// Replace the signing key before forgetting a profile. A crash between
+// these writes may require new consent but cannot revive an old grant.
+func (key *SettingsKey) rotate() error {
+	if key == nil {
+		return errors.New("settings key unavailable")
+	}
+	var next [32]byte
+	rand.Read(next[:])
+	if err := secure.Save(key.path, next[:]); err != nil {
+		return err
+	}
+	key.secret = next
+	return nil
 }
 
 func (key *SettingsKey) issue(now time.Time) map[string]any {
@@ -68,6 +86,9 @@ func (key *SettingsKey) accepts(token string, now time.Time) bool {
 // Only routing preferences can use the session. Identity, device and account
 // operations still use individual reviews over the administrative channel.
 func (b *Bridge) settings(w http.ResponseWriter, r *http.Request) {
+	// A request validated with the old grant must finish before logout.
+	b.commitMu.RLock()
+	defer b.commitMu.RUnlock()
 	bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || !b.settingsKey.accepts(bearer, b.now()) {
 		fail(w, http.StatusUnauthorized, "Сеанс управления настройками завершён. Повторите изменение.")
