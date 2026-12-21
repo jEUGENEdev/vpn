@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-func openDesktopOperator(dir string) (*desktopOperator, error) {
+func desktopOperatorSID() (*windows.SID, error) {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\LineVPN\Installer`, registry.QUERY_VALUE|registry.WOW64_64KEY)
 	if errors.Is(err, registry.ErrNotExist) {
 		return nil, nil
@@ -37,6 +37,14 @@ func openDesktopOperator(dir string) (*desktopOperator, error) {
 	}
 	if kind != windows.SidTypeUser {
 		return nil, nil // Unattended installs may belong to LocalSystem.
+	}
+	return sid, nil
+}
+
+func openDesktopOperator(dir string) (*desktopOperator, error) {
+	sid, err := desktopOperatorSID()
+	if err != nil || sid == nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, "desktop-operator.json")
 	token, err := writeOperatorToken(path)

@@ -46,7 +46,7 @@ func openDesktopOperator(_ string) (*desktopOperator, error) {
 	}
 	// launchctl must enter the active GUI bootstrap before running osascript
 	// as the operator. Keep only this fixed dialog operation across UID drop.
-	cmd := exec.Command(filepath.Join(operatorDir, "linevpn-agent"), "--operator-dialog", uid)
+	cmd := exec.Command(filepath.Join(operatorDir, "set-agent"), "--operator-dialog", uid)
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

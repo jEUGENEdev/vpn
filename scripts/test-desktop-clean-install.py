@@ -21,7 +21,8 @@ os.chdir(root)
 installer = pathlib.Path(sys.argv[1]).resolve()
 data = pathlib.Path('/var/lib/linevpn') if mac else pathlib.Path(os.environ['PROGRAMDATA']) / 'LineVPN'
 app = pathlib.Path('/Applications/Сеть.app') if mac else pathlib.Path(os.environ['ProgramFiles']) / 'LineVPN'
-agent = pathlib.Path('/Library/Application Support/LineVPN/linevpn-agent') if mac else app / 'resources/agent/linevpn-agent.exe'
+agent = pathlib.Path('/Library/Application Support/LineVPN/set-agent') if mac else app / 'resources/agent/set-agent.exe'
+legacy_agent = agent.with_name('linevpn-agent' if mac else 'linevpn-agent.exe')
 manager = root / 'build/macos-tested-setup.app/Contents/Resources/manage.sh'
 log = root / ('build/macos-clean-install.log' if mac else 'build/windows-clean-install.log')
 
@@ -40,6 +41,7 @@ def operation(action, expect_success=True, repair=False, package=None):
 
 
 def ready():
+    assert agent.is_file() and not legacy_agent.exists(), 'Wrong agent payload'
     deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
         try:
@@ -55,7 +57,7 @@ def ready():
 def removed():
     assert not data.exists(), 'Private credentials/state survived uninstall'
     assert not app.exists(), 'Installed application survived uninstall'
-    assert not agent.exists(), 'Service payload survived uninstall'
+    assert not agent.exists() and not legacy_agent.exists(), 'Service payload survived uninstall'
     if mac:
         assert not pathlib.Path('/Library/LaunchDaemons/dev.linevpn.agent.plist').exists()
         assert subprocess.run(['launchctl', 'print', 'system/dev.linevpn.agent'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
@@ -95,6 +97,10 @@ operation('uninstall')
 if gui is not None:
     gui.wait(timeout=15)
 removed()
+if not mac:
+    # Simulate a leftover file after explicit removal of an older MSI.
+    legacy_agent.parent.mkdir(parents=True)
+    legacy_agent.write_bytes(b'legacy fixture')
 operation('install')
 state = ready()
 assert (data / 'ui-token').read_bytes() != old_token, 'Old UI session reused'
@@ -102,7 +108,7 @@ assert not (data / 'clean-install-sentinel').exists()
 assert not state.get('account_id') and not state.get('server'), 'Old profile restored'
 assert not state.get('pending_protection'), 'Old local rules restored'
 if not mac:
-    for name in ('Сеть.exe', 'resources/app.asar', 'resources/agent/linevpn-agent.exe'):
+    for name in ('Сеть.exe', 'resources/app.asar', 'resources/agent/set-agent.exe'):
         assert hashlib.sha256((app / name).read_bytes()).digest() == hashlib.sha256((root / 'apps/desktop/dist/win-unpacked' / name).read_bytes()).digest(), f'Stale installed payload: {name}'
     shortcut_json = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', r'''
 $ErrorActionPreference = 'Stop'

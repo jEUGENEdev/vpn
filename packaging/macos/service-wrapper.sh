@@ -3,7 +3,7 @@
 # A crash/restart preserves protection. Recovery requires explicit off/removal.
 set -u
 vpn_base='/Library/Application Support/LineVPN'
-vpn_agent="$vpn_base/linevpn-agent"
+vpn_agent="$vpn_base/set-agent"
 vpn_pid=''
 cleanup() { "$vpn_agent" -data /var/lib/linevpn -recover-network; }
 stop_worker() {

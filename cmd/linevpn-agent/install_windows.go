@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -22,6 +24,73 @@ func reportInstallerError(err error) {
 		defer events.Close()
 		_ = events.Error(1, err.Error())
 	}
+}
+
+// This deferred MSI action runs once after authenticated readiness. The
+// operator can stop/start our service through Task Manager's Services tab.
+// Do not change the LocalSystem process ACL or grant service configuration.
+func grantServiceControl() error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return errors.New("service delegation requires an elevated installer")
+	}
+	sid, err := desktopOperatorSID()
+	if err != nil {
+		// Domain accounts may be unavailable offline. Keep the existing
+		// administrator-only fallback without granting an unverified SID.
+		reportInstallerError(fmt.Errorf("service control remains administrative: %w", err))
+		return nil
+	}
+	if sid == nil {
+		return nil // No interactive operator on a system deployment.
+	}
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	service, err := m.OpenService("LineVPN")
+	if err != nil {
+		return err
+	}
+	defer service.Close()
+	config, err := service.Config()
+	if err != nil {
+		return err
+	}
+	image, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args, err := windows.DecomposeCommandLine(config.BinaryPathName)
+	if err != nil || len(args) != 2 || !strings.EqualFold(args[0], image) || args[1] != "-service" {
+		return errors.New("unexpected LineVPN service image")
+	}
+	sd, err := windows.GetSecurityInfo(service.Handle, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	old, _, err := sd.DACL()
+	if err != nil || old == nil {
+		return errors.New("missing LineVPN service DACL")
+	}
+	// TrusteeValue stores a uintptr. Keep its Go allocation pinned until
+	// ACLFromEntries copies the SID into the merged ACL.
+	var pin runtime.Pinner
+	pin.Pin(sid)
+	defer pin.Unpin()
+	acl, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessPermissions: windows.SERVICE_QUERY_STATUS | windows.SERVICE_START | windows.SERVICE_STOP,
+		AccessMode:        windows.GRANT_ACCESS,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_USER,
+			TrusteeValue: windows.TrusteeValueFromSID(sid),
+		},
+	}}, old)
+	if err != nil {
+		return err
+	}
+	return windows.SetSecurityInfo(service.Handle, windows.SE_SERVICE, windows.DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }
 
 // MSI executes this copy from its Binary table, so removal still works when
@@ -120,8 +189,15 @@ func closeInstalledUI() error {
 	err = windows.Process32First(snapshot, &entry)
 	for err == nil {
 		name := windows.UTF16ToString(entry.ExeFile[:])
-		if strings.EqualFold(name, "Сеть.exe") || strings.EqualFold(name, "LineVPN.exe") || strings.EqualFold(name, "linevpn-agent.exe") {
-			process, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, entry.ProcessID)
+		agent := strings.EqualFold(name, "set-agent.exe") || strings.EqualFold(name, "linevpn-agent.exe")
+		if agent || strings.EqualFold(name, "Сеть.exe") || strings.EqualFold(name, "LineVPN.exe") {
+			// SCM stops the service. Waiting for either worker never requires
+			// termination rights, including while LocalSystem is exiting.
+			access := uint32(windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE)
+			if !agent {
+				access |= windows.PROCESS_TERMINATE
+			}
+			process, e := windows.OpenProcess(access, false, entry.ProcessID)
 			if e != nil {
 				if !errors.Is(e, windows.ERROR_INVALID_PARAMETER) {
 					return fmt.Errorf("open %s process %d: %w", name, entry.ProcessID, e)
@@ -142,14 +218,14 @@ func closeInstalledUI() error {
 					size = 0 // Never interpret an incomplete image-name buffer.
 				}
 				installed := filepath.Join(base, "LineVPN", name)
-				if strings.EqualFold(name, "linevpn-agent.exe") {
+				if agent {
 					installed = filepath.Join(base, "LineVPN", "resources", "agent", name)
 				}
 				if e == nil && strings.EqualFold(windows.UTF16ToString(buffer[:size]), installed) {
 					// SCM can report STOPPED shortly before the process exits.
 					// Wait for the worker; only the explicitly removed UI may
 					// be terminated. Do not release WFP under a live worker.
-					e = waitInstalledProcess(process, !strings.EqualFold(name, "linevpn-agent.exe"))
+					e = waitInstalledProcess(process, !agent)
 				}
 				windows.CloseHandle(process)
 				if e != nil {

@@ -347,9 +347,16 @@ public class VpnSmokeTest {
         assertEquals(notices.coverageText(true, "all"), notices.coverageText(true, "dual"));
         assertTrue("Process death still matters without lockdown",
                 notices.coverageText(false, "dual").contains("при остановке"));
-        ConnectivityManager connectivity = getInstrumentation().getTargetContext().getSystemService(ConnectivityManager.class);
+        android.content.Context target = getInstrumentation().getTargetContext();
+        android.content.pm.PackageManager packages = target.getPackageManager();
+        android.content.pm.ServiceInfo agent = packages.getServiceInfo(
+                new android.content.ComponentName(target, LineVpnService.class), 0);
+        assertEquals("set-agent", agent.loadLabel(packages).toString());
+        assertEquals("Сеть", agent.applicationInfo.loadLabel(packages).toString());
+        assertEquals("Activity and VPN must share the Go runtime", android.app.Application.getProcessName(), agent.processName);
+        ConnectivityManager connectivity = target.getSystemService(ConnectivityManager.class);
         awaitHostBeforeVPN(connectivity);
-        Intent intent = new Intent(getInstrumentation().getTargetContext(), MainActivity.class);
+        Intent intent = new Intent(target, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         Activity activity = getInstrumentation().startActivitySync(intent);
         long deadline = System.currentTimeMillis() + 30000;

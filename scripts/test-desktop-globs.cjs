@@ -61,6 +61,22 @@ test('copy and archive the desktop renderer', async () => {
     assert.ok(!fs.existsSync(path.join(destination, 'node_modules')));
     console.log('PASS: Electron payload contains the installed renderer, control bridge and icons');
 
+    // An incremental build can leave both generations in assets.
+    const staging = path.join(destination, 'staging');
+    const assets = path.join(staging, 'assets');
+    fs.mkdirSync(assets, {recursive: true});
+    const expected = ['set-agent.exe', 'THIRD_PARTY_NOTICES.txt', 'Uninstall-LineVPN.command'];
+    for (const name of [...expected, 'linevpn-agent.exe', 'linevpn-agent']) {
+      fs.writeFileSync(path.join(assets, name), name);
+    }
+    const resources = path.join(destination, 'resources');
+    await copyFiles(getFileMatchers(config, 'extraResources', resources, {
+      defaultSrc: staging, macroExpander: x => x, customBuildOptions: {},
+      globalOutDir: path.join(staging, 'dist'),
+    }), null, false);
+    assert.deepEqual(fs.readdirSync(path.join(resources, 'agent')).sort(), expected.sort());
+    console.log('PASS: Electron excludes old workers and retains the notices and macOS uninstaller');
+
     // Cover the directory-based ASAR API and the builder's tar API.
     const asar = builderRequire('@electron/asar');
     const tar = builderRequire('tar');

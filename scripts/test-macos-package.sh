@@ -31,7 +31,9 @@ for vpn_arch in arm64 x64; do
   vpn_app="$vpn_expanded/Payload/Applications/Сеть.app"
   codesign --verify --deep --strict "$vpn_app"
   lipo "$vpn_app/Contents/MacOS/LineVPN" -verify_arch "$vpn_macho_arch"
-  vpn_agent="$vpn_expanded/Payload/Library/Application Support/LineVPN/linevpn-agent"
+  vpn_support="$vpn_expanded/Payload/Library/Application Support/LineVPN"
+  vpn_agent="$vpn_support/set-agent"
+  [[ -x "$vpn_agent" && ! -e "$vpn_support/linevpn-agent" && ! -L "$vpn_support/linevpn-agent" ]]
   codesign --verify --strict "$vpn_agent"
   lipo "$vpn_agent" -verify_arch "$vpn_macho_arch"
   cmp "$vpn_agent" "$vpn_resources/recovery-$vpn_arch"
@@ -45,7 +47,7 @@ PY
     cmp "packaging/macos/$vpn_file" "$vpn_expanded/Scripts/$vpn_file"
   done
   for vpn_file in stop-service.sh uninstall.sh service-wrapper.sh service-account.sh; do
-    cmp "packaging/macos/$vpn_file" "$vpn_expanded/Payload/Library/Application Support/LineVPN/$vpn_file"
+    cmp "packaging/macos/$vpn_file" "$vpn_support/$vpn_file"
   done
   [[ "$(cat "$vpn_expanded/Scripts/version")" == "$vpn_version" ]]
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$vpn_app/Contents/Info.plist")" == dev.linevpn.desktop ]]

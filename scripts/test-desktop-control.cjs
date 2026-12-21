@@ -8,9 +8,11 @@ const id='a'.repeat(43),receipt='b'.repeat(43);
   await testInstallerDelegation(platform);
  }
  for(const [platform,system,selected,agent] of [
-  ['darwin','darwin','/Applications/Тест.app','/Library/Application Support/LineVPN/linevpn-agent'],
-  ['win32','windows',"C:\\Test's Apps\\Тест.exe",'C:\\Program Files\\LineVPN\\resources\\agent\\linevpn-agent.exe'],
+  ['darwin','darwin','/Applications/Тест.app','/Library/Application Support/LineVPN/set-agent'],
+  ['win32','windows',"C:\\Test's Apps\\Тест.exe",'C:\\Program Files\\LineVPN\\resources\\agent\\set-agent.exe'],
  ]){
+  const [,elevated]=elevationCommand(platform,'C:\\Program Files\\LineVPN\\resources',id,'C:\\Windows');
+  assert.ok(elevated.at(-1).includes(agent),'approval must invoke the installed agent');
   const info={id:'a'.repeat(64),path:selected,name:'Тест',platform:system};
   let calls=0;
   const choose=async options=>{

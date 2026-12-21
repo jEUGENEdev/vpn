@@ -28,6 +28,7 @@ vm.runInNewContext(main,{
  await interval();assert.equal(dialogs.length,1);
  assert.ok(!dialogs[0].detail.includes('выберите восстановление'));
  assert.ok(dialogs[0].detail.includes('Удалите'));
+ assert.match(dialogs[0].detail,/Службы → LineVPN → Запустить.*Удалите/s);
  assert.ok(!dialogs[0].detail.toLowerCase().includes('восстанов'));
  assert.ok(dialogs[0].detail.includes('ключ доступа'));
  ready=true;await interval();assert.equal(loads,1,'recovery must not reload the UI or lose input');

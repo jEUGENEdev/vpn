@@ -3,6 +3,7 @@
 set -euo pipefail
 [[ "${GITHUB_ACTIONS:-}" == true ]] || { echo 'Use isolated CI' >&2; exit 1; }
 cd "$(dirname "$0")/.."
+vpn_worker='^/Library/Application Support/LineVPN/set-agent( |$)'
 recover() {
   local vpn_test_status=$?
   if [[ "$vpn_test_status" -ne 0 ]]; then
@@ -24,9 +25,9 @@ PYHEALTH
       /sbin/route -n get 127.0.0.1
       /sbin/route -n get 1.1.1.1
       sudo /usr/sbin/lsof -n -P -iTCP:17891
-      /bin/ps -axo uid,pid,command | grep linevpn-agent
+      /bin/ps -axo uid,pid,comm | grep -F set-agent
     } > build/macos-network.log 2>&1 || true
-    sudo /usr/bin/pkill -QUIT -x linevpn-agent || true
+    sudo /usr/bin/pkill -QUIT -f "$vpn_worker" || true
   fi
   sudo /bin/bash build/macos-tested-setup.app/Contents/Resources/stop-service.sh || true
   vpn_native_arch=x64
@@ -48,6 +49,7 @@ for ((i=0; i<20; i++)); do
   sleep 1
 done
 if [[ "$vpn_ready" != true ]]; then echo "Local service API never became ready" >&2; exit 1; fi
+sudo /usr/bin/pgrep -f "$vpn_worker" >/dev/null
 python3 -c 'import json; v=json.load(open("build/macos-state.json")); assert v["tunnel"] and v["guard"]'
 # Launch the app installed with the service, after the packaged service is ready.
 python3 - <<'PYGUI'
@@ -72,7 +74,7 @@ python3 -c 'import json; assert "1.1.1.1" in json.load(open("build/macos-state.j
 if curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace; then echo "Protected connection escaped VPN" >&2; exit 1; fi
 python3 scripts/test-desktop-power.py
 # Abrupt worker death must retain the firewall, including existing PF states.
-sudo /usr/bin/pkill -KILL -x linevpn-agent
+sudo /usr/bin/pkill -KILL -f "$vpn_worker"
 sleep 2
 if curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace; then echo "Protected connection escaped VPN" >&2; exit 1; fi
 sudo /bin/bash packaging/macos/stop-service.sh
@@ -93,6 +95,7 @@ assert report.read_text().startswith('PASS:'), 'Packaged Electron did not load t
 PYGUI
 sudo /bin/bash build/macos-tested-setup.app/Contents/Resources/manage.sh uninstall
 [[ ! -f /Library/LaunchDaemons/dev.linevpn.agent.plist ]]
+[[ ! -e '/Library/Application Support/LineVPN/set-agent' ]]
 [[ ! -e '/Library/Application Support/LineVPN/linevpn-agent' ]]
 curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://example.com
 printf 'PASS: unified PKG uninstall/fresh install clears state, installed UI, DNS, protected failures, off/on, process termination, service stop and uninstall recovery\n' > build/macos-native.txt

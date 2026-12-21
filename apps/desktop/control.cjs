@@ -10,16 +10,22 @@ const settingsActions = new Set(['rules','dismiss','applications','vpn','traffic
 const accountActions = new Set(['bootstrap','login','logout','register','pair/claim','pair','revoke','secondary-vpn','access-key/rotate']);
 const ticketPattern = /^[A-Za-z0-9_-]{43}$/;
 
+function agentPath(platform, resources) {
+  if (platform === 'darwin') return '/Library/Application Support/LineVPN/set-agent';
+  if (platform === 'win32') return path.win32.join(resources, 'agent', 'set-agent.exe');
+  throw Error('Управление поддерживается в Windows и macOS');
+}
+
 // Only an opaque request ID is placed in process arguments. Credentials, server
 // profiles and result receipts never enter the elevated command line.
 function elevationCommand(platform, resources, id, systemRoot) {
   if (!ticketPattern.test(id)) throw Error('Неверное подтверждение');
   if (platform === 'darwin') {
-    const command = "'/Library/Application Support/LineVPN/linevpn-agent' --approve-control " + id;
+    const command = "'" + agentPath(platform, resources) + "' --approve-control " + id;
     return ['/usr/bin/osascript', ['-e', 'do shell script ' + JSON.stringify(command) + ' with administrator privileges']];
   }
   if (platform === 'win32') {
-    const agent = path.win32.join(resources, 'agent', 'linevpn-agent.exe');
+    const agent = agentPath(platform, resources);
     const quoted = "'" + agent.replaceAll("'", "''") + "'";
     const script = "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath " + quoted + " -ArgumentList @('--approve-control','" + id + "') -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode";
     return [path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile','-NonInteractive','-Command',script]];
@@ -34,7 +40,7 @@ async function pickExecutable(showDialog, platform=process.platform, resources=p
   else throw Error('Выбор приложения доступен в Windows и macOS');
   const {canceled,filePaths}=await showDialog(options);
   if(canceled||!filePaths.length)return null;
-  const agent=platform==='win32'?path.win32.join(resources,'agent','linevpn-agent.exe'):'/Library/Application Support/LineVPN/linevpn-agent';
+  const agent=agentPath(platform, resources);
   try {
     const {stdout}=await execute(agent,['--identify-application',filePaths[0]],{timeout:30000,maxBuffer:32768,windowsHide:true});
     const info=JSON.parse(stdout);

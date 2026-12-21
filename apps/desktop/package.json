@@ -1,6 +1,6 @@
 {
   "name": "linevpn-desktop",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "Сеть — VPN с разрешениями для приложений и адресов",
   "author": "jEUGENEdev",
@@ -42,7 +42,12 @@
     "extraResources": [
       {
         "from": "assets",
-        "to": "agent"
+        "to": "agent",
+        "filter": [
+          "set-agent.exe",
+          "THIRD_PARTY_NOTICES.txt",
+          "Uninstall-LineVPN.command"
+        ]
       }
     ],
     "mac": {

@@ -55,6 +55,7 @@ func main() {
 		}
 		return
 	}
+	grant := flag.Bool("grant-service-control", false, "grant Windows service start/stop to the installer account")
 	prepare := flag.Bool("prepare-install", false, "prepare a fresh Windows installation after explicit removal")
 	uninstall := flag.Bool("uninstall-state", false, "remove local Windows client state after the service stops")
 	dir := flag.String("data", platform.DefaultDir(), "protected state directory")
@@ -62,6 +63,13 @@ func main() {
 	check := flag.Bool("check-service", false, "wait for authenticated local service readiness without changing state")
 	recover := flag.Bool("recover-network", false, "explicitly restore DNS and remove LineVPN firewall rules")
 	flag.Parse()
+	if *grant {
+		if err := grantServiceControl(); err != nil {
+			reportInstallerError(err)
+			log.Fatal(err)
+		}
+		return
+	}
 	if *prepare || *uninstall {
 		if err := cleanInstallation(*prepare); err != nil {
 			reportInstallerError(err)

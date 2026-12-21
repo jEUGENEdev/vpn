@@ -10,8 +10,12 @@ args = parser.parse_args()
 version = args.version or product_version()
 version_parts(version)
 root=args.payload.resolve(); out=args.output
-for required in ('Сеть.exe', 'resources/agent/linevpn-agent.exe'):
+agent_path = 'resources/agent/set-agent.exe'
+for required in ('Сеть.exe', agent_path):
  if not (root / required).is_file(): parser.error('Missing payload file: ' + required)
+# Never package an old worker left in an incremental Electron build.
+for item in (root / 'resources/agent').iterdir():
+ if item.name.casefold() == 'linevpn-agent.exe': parser.error('Stale payload file: ' + item.name)
 out.parent.mkdir(parents=True, exist_ok=True)
 ns='http://wixtoolset.org/schemas/v4/wxs'; ET.register_namespace('',ns)
 def node(parent,tag,**attrs):return ET.SubElement(parent,'{'+ns+'}'+tag,attrs)
@@ -39,7 +43,7 @@ for i,file in enumerate(sorted(root.rglob('*'))):
   if d not in dirs:dirs[d]=node(dirs[d.parent],'Directory',Id='D'+uuid.uuid5(uuid.NAMESPACE_URL,str(d)).hex,Name=d.name)
  cid='C'+uuid.uuid5(uuid.NAMESPACE_URL,rel.as_posix()).hex
  c=node(dirs[parent],'Component',Id=cid,Guid=str(uuid.uuid5(uuid.NAMESPACE_URL,'linevpn:'+rel.as_posix())),Bitness='always64')
- fid='Agent' if rel.as_posix()=='resources/agent/linevpn-agent.exe' else ('ClientUI' if rel.as_posix()=='Сеть.exe' else 'F'+str(i))
+ fid='Agent' if rel.as_posix()==agent_path else ('ClientUI' if rel.as_posix()=='Сеть.exe' else 'F'+str(i))
  node(c,'File',Id=fid,Source=str(file),KeyPath='yes')
  if fid=='Agent':
   agent_component=c
@@ -60,14 +64,17 @@ node(c,'RegistryValue',Root='HKLM',Key='Software\\LineVPN\\Installer',Name='Desk
 node(feature,'ComponentRef',Id='SetStartMenuShortcut')
 # The cached MSI owns an independent copy. A missing installed executable must
 # not make explicit uninstall impossible or strand the persistent WFP filters.
-node(p,'Binary',Id='InstallerAgent',SourceFile=str(root / 'resources/agent/linevpn-agent.exe'))
+node(p,'Binary',Id='InstallerAgent',SourceFile=str(root / agent_path))
 node(p,'CustomAction',Id='RemoveClientState',BinaryRef='InstallerAgent',ExeCommand='-uninstall-state',Execute='deferred',Impersonate='no',Return='check')
 node(p,'CustomAction',Id='RollbackCleanInstall',BinaryRef='InstallerAgent',ExeCommand='-uninstall-state',Execute='rollback',Impersonate='no',Return='check')
 node(p,'CustomAction',Id='PrepareCleanInstall',BinaryRef='InstallerAgent',ExeCommand='-prepare-install',Execute='deferred',Impersonate='no',Return='check')
 node(p,'CustomAction',Id='CheckServiceReady',FileRef='Agent',ExeCommand='-check-service',Execute='deferred',Impersonate='no',Return='check')
+node(p,'CustomAction',Id='GrantServiceControl',FileRef='Agent',ExeCommand='-grant-service-control',Execute='deferred',Impersonate='no',Return='check')
 sequence=node(p,'InstallExecuteSequence')
 node(sequence,'Custom',Action='RollbackCleanInstall',Before='InstallFiles',Condition='NOT Installed AND NOT REMOVE')
 node(sequence,'Custom',Action='PrepareCleanInstall',Before='RollbackCleanInstall',Condition='NOT Installed AND NOT REMOVE')
 node(sequence,'Custom',Action='CheckServiceReady',After='StartServices',Condition='NOT REMOVE AND NOT UPGRADINGPRODUCTCODE')
-node(sequence,'Custom',Action='RemoveClientState',After='StopServices',Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE')
+node(sequence,'Custom',Action='GrantServiceControl',After='CheckServiceReady',Condition='NOT Installed AND NOT REMOVE')
+# StopServices -> DeleteServices prevents a delegated restart during cleanup.
+node(sequence,'Custom',Action='RemoveClientState',After='DeleteServices',Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE')
 out.write_bytes(ET.tostring(w,encoding='utf-8',xml_declaration=True))

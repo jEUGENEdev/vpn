@@ -10,7 +10,7 @@ function Get-SetState {
     if ($LASTEXITCODE -ne 0) { throw 'Local service unavailable' }
     return ($output | ConvertFrom-Json)
 }
-$agent = Join-Path $env:ProgramFiles 'LineVPN/resources/agent/linevpn-agent.exe'
+$agent = Join-Path $env:ProgramFiles 'LineVPN/resources/agent/set-agent.exe'
 $log = Join-Path (Get-Location) 'build/windows-install.log'
 $nativeOK = $false
 $env:LINEVPN_NATIVE_RECOVERY_TEST = "1"
@@ -20,6 +20,11 @@ try {
     $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"')) -Wait -PassThru
     if ($install.ExitCode -notin @(0, 3010)) { throw "MSI installation failed: $($install.ExitCode)" }
     Write-Output 'MSI installed; waiting for local service'
+    $service = Get-CimInstance Win32_Service -Filter "Name='LineVPN'"
+    $image = (Get-Process -Id $service.ProcessId).Path
+    if ($image -ne (Resolve-Path -LiteralPath $agent).Path) { throw 'Wrong agent running under LineVPN' }
+    $legacyAgent = Join-Path (Split-Path -Parent $agent) 'linevpn-agent.exe'
+    if (Test-Path -LiteralPath $legacyAgent) { throw 'Legacy agent installed beside set-agent' }
     $state = $null
     for ($i=0; $i -lt 20; $i++) {
         try {
@@ -28,6 +33,21 @@ try {
         } catch { Start-Sleep -Seconds 1 }
     }
     if (-not $state.tunnel -or -not $state.guard) { throw 'TUN or persistent guard unavailable' }
+    # The installer delegates SCM control to this SID, never service
+    # configuration, ownership changes or unrestricted process access.
+    $operatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $sddl = (sc.exe sdshow LineVPN | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect service permissions' }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    $grants = @($descriptor.DiscretionaryAcl | Where-Object {
+        $_.AceType -eq 'AccessAllowed' -and $_.SecurityIdentifier -eq $operatorSid
+    })
+    if ($grants.Count -ne 1 -or $grants[0].AccessMask -ne 0x34) { throw 'Unexpected installer SID service rights' }
+    foreach ($entry in $descriptor.DiscretionaryAcl) {
+        if ($entry.AceType -eq 'AccessAllowed' -and $entry.SecurityIdentifier.Value -in @('S-1-1-0','S-1-5-4','S-1-5-11','S-1-5-32-545') -and ($entry.AccessMask -band 0x30)) {
+            throw 'Service start/stop exposed to other users'
+        }
+    }
     # Exercise the shipped Electron/ASAR against the actual service, too.
     $env:LINEVPN_SMOKE_TEST_REPORT = Join-Path (Get-Location) 'build/windows-gui.txt'
     $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Сеть.lnk'
@@ -60,6 +80,15 @@ try {
     if ($LASTEXITCODE -eq 0) { throw 'Offline approved address bypassed VPN' }
     python scripts/test-desktop-power.py
     if ($LASTEXITCODE -ne 0) { throw 'Native power cycle regression failed' }
+    Write-Output 'Checking SCM stop/start with protection enabled'
+    $worker = Get-Process -Id (Get-CimInstance Win32_Service -Filter "Name='LineVPN'").ProcessId
+    Stop-Service -Name LineVPN
+    if (-not $worker.WaitForExit(30000)) { throw 'Stopped service still has a worker' }
+    & curl.exe --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
+    if ($LASTEXITCODE -eq 0) { throw 'Stopping the service released the guard' }
+    Start-Service -Name LineVPN
+    & $agent -check-service
+    if ($LASTEXITCODE -ne 0) { throw 'Agent did not become ready after start' }
     Write-Output 'Checking abrupt process termination and retained protection'
     Set-Service LineVPN -StartupType Disabled
     $vpnProcess = (Get-CimInstance Win32_Service -Filter "Name='LineVPN'").ProcessId
@@ -75,7 +104,7 @@ try {
     $remove = Start-Process msiexec.exe -ArgumentList @('/x', ('"' + $msi + '"'), '/qn', '/norestart') -Wait -PassThru
     if ($remove.ExitCode -notin @(0,3010)) { throw "MSI removal failed: $($remove.ExitCode)" }
     if (Get-Service LineVPN -ErrorAction SilentlyContinue) { throw 'Service survived uninstall' }
-    if (Test-Path $agent) { throw 'Agent survived uninstall' }
+    if ((Test-Path $agent) -or (Test-Path $legacyAgent)) { throw 'Agent survived uninstall' }
     & curl.exe --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -ne 0) { throw 'Network failed after uninstall' }
     Resolve-DnsName example.com -Type A -DnsOnly -QuickTimeout | Out-Null
@@ -91,7 +120,7 @@ try {
         Set-Service LineVPN -StartupType Disabled
         Stop-Service LineVPN -ErrorAction Continue
     }
-    & apps/desktop/assets/linevpn-agent.exe -recover-network
+    & apps/desktop/assets/set-agent.exe -recover-network
     if (-not $nativeOK) { Start-Process msiexec.exe -ArgumentList @('/x', ('"' + $msi + '"'), '/qn', '/norestart') -Wait | Out-Null }
 }
 if ($nativeOK) { 'PASS: MSI uninstall/fresh install clears state and leaves one product, DNS, protected failures, off/on, process termination and automatic uninstall recovery' | Set-Content build/windows-native.txt }
