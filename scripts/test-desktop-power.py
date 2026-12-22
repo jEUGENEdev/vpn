@@ -65,7 +65,8 @@ def ready(enabled):
 def direct_works():
     addresses = socket.getaddrinfo("example.com", 443, type=socket.SOCK_STREAM)
     assert addresses
-    fake = (ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("fd04:6c69:6e65::/96"))
+    fake = (ipaddress.ip_network("198.18.0.0/15"), ipaddress.ip_network("240.0.0.0/8"),
+            ipaddress.ip_network("fd04:6c69:6e65::/96"))
     assert all(not any(ipaddress.ip_address(a[4][0]) in prefix for prefix in fake) for a in addresses), addresses
     with opener.open("http://1.1.1.1/cdn-cgi/trace", timeout=8) as response:
         assert response.status == 200

@@ -68,6 +68,8 @@ func TestPublicSuffixHostDNS(t *testing.T) {
 					}
 				})
 			}
+			// Both modes must use synthetic addresses beyond the original pool.
+			advancePool(t, c.DNS, 131069)
 			for _, host := range []string{"sdmntprdenmarkeast.oaiusercontent.com", "sdmntprnortheu.oaiusercontent.com"} {
 				for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 					q := new(dns.Msg)
@@ -99,6 +101,72 @@ func TestPublicSuffixHostDNS(t *testing.T) {
 						t.Errorf("%s routes to %q, want %q: %v", addr, target, host, err)
 					}
 				}
+			}
+			// A positive upstream answer must never escape as a real IP at the final limit.
+			advancePool(t, c.DNS, dnsCapacity)
+			for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
+				query, err := new(dns.Msg).SetQuestion("overflow.example.org.", typ).Pack()
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := c.answerDNS(t.Context(), query, netip.MustParseAddr("172.29.255.2"), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var r dns.Msg
+				if err := r.Unpack(raw); err != nil || r.Rcode != dns.RcodeServerFailure || len(r.Answer) != 0 {
+					t.Fatal("expected SERVFAIL without addresses at the final limit", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnknownFakeIPCannotOpenSocketOrBecomeResolver(t *testing.T) {
+	for _, mode := range []string{TrafficSelective, TrafficAll, TrafficDual} {
+		t.Run(mode, func(t *testing.T) {
+			var attempts atomic.Int32
+			var c *Client
+			if mode == TrafficAll {
+				c = fullDNSClient(t, func(w dns.ResponseWriter, q *dns.Msg) {
+					attempts.Add(1)
+					w.WriteMsg(new(dns.Msg).SetReply(q))
+				})
+			} else {
+				c = testTrafficClient(t)
+				c.config.TrafficMode = mode
+			}
+			c.Direct.Control = func(string, string, syscall.RawConn) error {
+				attempts.Add(1)
+				return errors.New("stop before connect")
+			}
+			query, err := new(dns.Msg).SetQuestion("probe.example.org.", dns.TypeA).Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, literal := range []string{"198.18.0.2", "::ffff:198.18.0.2", "fd04:6c69:6e65::2", "240.0.0.1", "::ffff:240.0.0.1"} {
+				ip := netip.MustParseAddr(literal)
+				if _, err := c.target(ip); err == nil {
+					t.Errorf("unknown address accepted by TUN: %v", ip)
+				}
+				for _, network := range []string{"tcp", "udp"} {
+					// The physical dialer must also filter these addresses after
+					// resolving an otherwise ordinary direct destination.
+					if conn, err := c.Direct.DialContext(t.Context(), network, net.JoinHostPort(literal, "443")); err == nil {
+						conn.Close()
+						t.Fatal("synthetic address reached a physical socket")
+					}
+					if conn, err := c.Dial(t.Context(), network, literal, 443); err == nil {
+						conn.Close()
+						t.Errorf("unknown address connected over %s", network)
+					}
+					if _, err := c.answerDNS(t.Context(), query, ip, network == "tcp"); err == nil {
+						t.Errorf("unknown resolver accepted over %s", network)
+					}
+				}
+			}
+			if attempts.Load() != 0 || len(c.observed) != 0 {
+				t.Fatalf("unknown Fake-IP reached routing or resolver, attempts=%d", attempts.Load())
 			}
 		})
 	}

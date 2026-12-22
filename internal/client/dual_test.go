@@ -195,34 +195,42 @@ func TestDualProfileReplacementPowerAndFailedSave(t *testing.T) {
 }
 
 func TestDualDNSKeepsNameUntilRouting(t *testing.T) {
-	c := testTrafficClient(t)
-	c.config.TrafficMode = TrafficDual
-	c.secondary = new(transport.Runtime)
-	c.config.Pinned = []string{"primary.test"}
-	app := testApp("a")
-	c.apps[app.ID] = model.Application{ApplicationInfo: app, Decision: "addresses"}
-	c.ready = true
-	for host, want := range map[string]policy.Route{"sub.primary.test": policy.VPN, "secondary.test": policy.Secondary} {
-		for _, kind := range []uint16{dns.TypeA, dns.TypeAAAA} {
-			q := new(dns.Msg).SetQuestion(host+".", kind)
-			raw, _ := q.Pack()
-			reply, err := c.answerDNS(t.Context(), raw, netip.MustParseAddr("172.29.255.2"), false)
-			var msg dns.Msg
-			if err != nil || msg.Unpack(reply) != nil || len(msg.Answer) != 1 || msg.Answer[0].Header().Ttl != 0 {
-				t.Fatal("expected local synthetic DNS answer", err)
+	for name, used := range map[string]uint64{"original": 0, "reserve": dnsWindow} {
+		t.Run(name, func(t *testing.T) {
+			c := testTrafficClient(t)
+			advancePool(t, c.DNS, used)
+			c.config.TrafficMode = TrafficDual
+			c.secondary = new(transport.Runtime)
+			c.config.Pinned = []string{"primary.test"}
+			app := testApp("a")
+			c.apps[app.ID] = model.Application{ApplicationInfo: app, Decision: "addresses"}
+			c.ready = true
+			for host, want := range map[string]policy.Route{"sub.primary.test": policy.VPN, "secondary.test": policy.Secondary} {
+				for _, kind := range []uint16{dns.TypeA, dns.TypeAAAA} {
+					q := new(dns.Msg).SetQuestion(host+".", kind)
+					raw, _ := q.Pack()
+					reply, err := c.answerDNS(t.Context(), raw, netip.MustParseAddr("172.29.255.2"), false)
+					var msg dns.Msg
+					if err != nil || msg.Unpack(reply) != nil || len(msg.Answer) != 1 || msg.Answer[0].Header().Ttl != 0 {
+						t.Fatal("expected local synthetic DNS answer", err)
+					}
+					var ip netip.Addr
+					switch rr := msg.Answer[0].(type) {
+					case *dns.A:
+						ip, _ = netip.AddrFromSlice(rr.A)
+					case *dns.AAAA:
+						ip, _ = netip.AddrFromSlice(rr.AAAA)
+					}
+					if kind == dns.TypeA && netip.MustParsePrefix("240.0.0.0/8").Contains(ip.Unmap()) != (used == dnsWindow) {
+						t.Fatalf("unexpected address for %s pool: %v", name, ip)
+					}
+					target, err := c.target(ip)
+					if err != nil || !IsFake(ip) || target != host || c.routeLocked(target, app.ID) != want {
+						t.Fatal("domain route lost", host, err)
+					}
+				}
 			}
-			var ip netip.Addr
-			switch rr := msg.Answer[0].(type) {
-			case *dns.A:
-				ip, _ = netip.AddrFromSlice(rr.A)
-			case *dns.AAAA:
-				ip, _ = netip.AddrFromSlice(rr.AAAA)
-			}
-			target, err := c.target(ip)
-			if err != nil || !IsFake(ip) || target != host || c.routeLocked(target, app.ID) != want {
-				t.Fatal("domain route lost", host, err)
-			}
-		}
+		})
 	}
 }
 
