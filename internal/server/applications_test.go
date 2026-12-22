@@ -14,7 +14,7 @@ import (
 )
 
 func TestAppTunnelAndFailureReportsAreDeviceScoped(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	st, err := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

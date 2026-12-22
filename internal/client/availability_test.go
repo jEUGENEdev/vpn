@@ -58,7 +58,7 @@ func TestVPNFailureIsScopedToEndpointProtocolAndApplication(t *testing.T) {
 	c.apps[app.ID] = model.Application{ApplicationInfo: app, Decision: "trusted"}
 	c.apps[other.ID] = model.Application{ApplicationInfo: other, Decision: "trusted"}
 	failed := flowKey{Target: "media.example.com", AppID: app.ID, Network: "udp", Port: 443}
-	c.failVPNLocked(failed)
+	c.failVPNLocked(failed.via(policy.AppVPN))
 	if c.routeFlowLocked(failed) != policy.AppVPN {
 		t.Fatal("failed endpoint lost VPN route")
 	}
@@ -71,16 +71,16 @@ func TestVPNFailureIsScopedToEndpointProtocolAndApplication(t *testing.T) {
 		if c.routeFlowLocked(key) != policy.AppVPN {
 			t.Fatalf("unrelated media route lost VPN: %+v", key)
 		}
-		c.recoverVPNLocked(key)
+		c.recoverVPNLocked(key.via(policy.AppVPN))
 		if !c.vpnFailed || c.routeFlowLocked(failed) != policy.AppVPN {
 			t.Fatal("another flow hid the failed endpoint")
 		}
 	}
-	c.vpnFailures[failed] = time.Now().Add(-time.Second)
+	c.vpnFailures[failed.via(policy.AppVPN)] = time.Now().Add(-time.Second)
 	if c.routeFlowLocked(failed) != policy.AppVPN {
 		t.Fatal("failed endpoint did not retry VPN after cooldown")
 	}
-	c.recoverVPNLocked(failed)
+	c.recoverVPNLocked(failed.via(policy.AppVPN))
 	if c.vpnFailed {
 		t.Fatal("endpoint recovery was not reported")
 	}

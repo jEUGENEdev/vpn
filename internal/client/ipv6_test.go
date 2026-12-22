@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/model"
+	"github.com/jEUGENEdev/vpn/internal/policy"
 	"github.com/jEUGENEdev/vpn/internal/transport"
+	"github.com/miekg/dns"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -77,12 +79,42 @@ func TestIPv6TCPUsesSelectedVPNTunnel(t *testing.T) {
 			finished := make(chan error, 1)
 			c.NewConnectionEx(ctx, left, M.SocksaddrFrom(netip.MustParseAddr("fd04:6c69:6e65:ffff::1"), 12345), M.SocksaddrFrom(ip, 443), func(err error) { finished <- err })
 			right.SetDeadline(time.Now().Add(3 * time.Second))
-			if _, err = right.Write([]byte("tunnel")); err != nil {
-				t.Fatal(err)
+			echo := func(payload string) {
+				t.Helper()
+				if _, err := io.WriteString(right, payload); err != nil {
+					t.Fatal(err)
+				}
+				response := make([]byte, len(payload))
+				if _, err := io.ReadFull(right, response); err != nil || string(response) != payload {
+					t.Fatal("IPv6 TCP did not reach the VPN outbound", err)
+				}
 			}
-			response := make([]byte, 6)
-			if _, err = io.ReadFull(right, response); err != nil || string(response) != "tunnel" {
-				t.Fatal("IPv6 TCP did not reach the VPN outbound", string(response), err)
+			echo("tunnel")
+			if mode == "full-domain" {
+				var upstream io.Closer
+				c.mu.RLock()
+				for conn, flow := range c.active {
+					if flow.Target == "example.com" && flow.Route == policy.AppVPN {
+						upstream = conn
+					}
+				}
+				c.mu.RUnlock()
+				if upstream == nil {
+					t.Fatal("missing active VPN route for the original domain")
+				}
+				// Retire the first binding while the TCP stream is in use.
+				advancePool(t, c.DNS, 131069)
+				poolQuery(t, c.DNS, "new.example.org", dns.TypeA, dns.RcodeSuccess)
+				if _, err := c.target(ip); err == nil {
+					t.Fatal("retired address still available for new connections")
+				}
+				echo("still connected")
+				c.mu.RLock()
+				flow := c.active[upstream]
+				c.mu.RUnlock()
+				if flow.Target != "example.com" || flow.Route != policy.AppVPN {
+					t.Fatal("pool renewal replaced or rerouted the active VPN connection")
+				}
 			}
 			right.Close()
 			// End both directions explicitly; clean upload EOF preserves replies.

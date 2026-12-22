@@ -18,7 +18,7 @@ import (
 
 func deviceTestServer(t *testing.T) (*Server, func(string, string, any, int) map[string]any) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	st, err := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

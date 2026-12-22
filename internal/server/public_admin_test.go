@@ -93,24 +93,56 @@ func TestPublicAdminRejectsCrossOriginAndLimitsLogin(t *testing.T) {
 }
 
 func TestPublicAdminStaticFilesRequireExplicitConfiguration(t *testing.T) {
+	f := newAuthFixture(t)
+	_, _, credentials := f.account()
+	device := f.call("/api/login", "", credentials, 200)["token"].(string)
+	static := ui.Handler("admin")
 	for _, enabled := range []bool{false, true} {
-		f := newAuthFixture(t)
 		f.s.Config.PublicAdmin = enabled
-		h := f.s.Handler(ui.Handler("admin"))
-		for _, path := range []string{"/", "/app.js", "/style.css"} {
+		public := f.s.Handler(static)
+		get := func(h http.Handler, path, token string, want int) string {
+			t.Helper()
 			r := httptest.NewRequest("GET", "https://8.8.8.8:8443"+path, nil)
+			if token != "" {
+				r.Header.Set("Authorization", "Bearer "+token)
+			}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			want := http.StatusNotFound
-			if enabled {
-				want = http.StatusOK
-			}
 			if w.Code != want {
-				t.Fatalf("public_admin=%t %s: %d, want %d", enabled, path, w.Code, want)
+				t.Errorf("public_admin=%t %s: %d, want %d", enabled, path, w.Code, want)
 			}
-			if enabled && path == "/" && !strings.Contains(w.Body.String(), `id="login-form"`) {
-				t.Fatal("public root did not serve the login page")
+			return w.Body.String()
+		}
+		get(public, "/api/sync", device, 200)
+		get(public, "/healthz", "", 200)
+		for _, local := range []bool{false, true} {
+			h := public
+			if local {
+				h = f.s.AdminHandler(static)
 			}
+			if !local && !enabled {
+				for _, path := range []string{"/", "/index.html", "/app.js", "/style.css", "/icon.png", "/panel.html", "/api/admin/accounts"} {
+					get(h, path, "", 404)
+					get(h, path, "admin", 404)
+				}
+				continue
+			}
+			page := get(h, "/", "", 200)
+			if !strings.Contains(page, `id="login-form"`) || strings.Contains(page, "VPN") ||
+				strings.Contains(page, `id="accounts"`) || strings.Contains(page, `id="server-profile"`) {
+				t.Errorf("public_admin=%t local=%t: expected only the sign-in form", enabled, local)
+			}
+			for _, path := range []string{"/app.js", "/style.css", "/icon.png"} {
+				get(h, path, "", 200)
+			}
+			for _, path := range []string{"/panel.html", "/api/admin/accounts", "/api/admin/bootstrap"} {
+				get(h, path, "", 401)
+				get(h, path, device, 401)
+			}
+			if !strings.Contains(get(h, "/panel.html", "admin", 200), `id="accounts"`) {
+				t.Error("authenticated administrator cannot load the panel")
+			}
+			get(h, "/api/admin/accounts", "admin", 200)
 		}
 	}
 }

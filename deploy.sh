@@ -18,6 +18,10 @@ IP
   [[ "$linevpn_user" =~ ^[a-z_][a-z0-9_-]{0,31}\$?$ ]] || { fail 'Invalid SSH username.'; return 1; }
   [[ "$linevpn_port" =~ ^[0-9]{1,5}$ ]] && ((10#$linevpn_port >= 1 && 10#$linevpn_port <= 65535)) || { fail 'Invalid VPS_PORT.'; return 1; }
   [[ "$linevpn_password" != *$'\n'* && "$linevpn_password" != *$'\r'* ]] || { fail 'SSH/sudo password must be on one line.'; return 1; }
+  case "${VPN_PUBLIC_ADMIN:-}" in
+    ''|true|false) ;;
+    *) fail 'VPN_PUBLIC_ADMIN must be true, false or empty.'; return 1 ;;
+  esac
   local count
   count=$(LC_ALL=C printf '%s' "$linevpn_admin" | wc -c | tr -d ' ')
   ((count >= 16 && count <= 72)) && [[ "$linevpn_admin" != *$'\n'* && "$linevpn_admin" != *$'\r'* && "$linevpn_admin" != [[:space:]]* && "$linevpn_admin" != *[[:space:]] ]] || { fail 'VPN admin password must be 16-72 UTF-8 bytes, without surrounding whitespace.'; return 1; }
@@ -72,7 +76,7 @@ prepare_source() {
     [[ -f "$LINEVPN_SERVER_BUNDLE" ]] || { fail 'Cannot read LINEVPN_SERVER_BUNDLE.'; return 1; }
     cp -- "$LINEVPN_SERVER_BUNDLE" "$linevpn_tmp/source.tar.gz"
   else
-    printf '%s\n' 'Building server binaries locally (Go 1.27.4), before contacting the VPS.'
+    printf '%s\n' 'Building server binaries locally (Go 1.27.5), before contacting the VPS.'
     bash "$linevpn_root/scripts/package-server.sh"
     cp -- "$linevpn_root/build/linevpn-server-bundle.tar.gz" "$linevpn_tmp/source.tar.gz"
   fi
@@ -86,7 +90,7 @@ decode64() {
 }
 
 verify_public() {
-  python3 "$linevpn_root/scripts/deploy-actions.py" --host "$linevpn_host" --certificate "$1" --reality-sni "$2"
+  python3 "$linevpn_root/scripts/deploy-actions.py" --host "$linevpn_host" --certificate "$1" --reality-sni "$2" --public-admin "$3"
 }
 
 cleanup() {
@@ -109,8 +113,9 @@ main() {
       'Enter host, username, password and vpn admin password when prompted.' \
       'Alternatively set VPS_HOST, VPS_USERNAME, VPS_PASSWORD, VPN_ADMIN_PASSWORD.' \
       'Optional: VPS_PORT (22), VPS_IDENTITY_FILE, VPS_HOST_FINGERPRINT=SHA256:...' \
+      'VPN_PUBLIC_ADMIN=true or false. Omit to keep the current mode (local on new servers).' \
       'Set VPS_PASSWORD to an empty string for SSH keys with passwordless sudo.' \
-      'Requires Python 3.11+ and Go 1.27.4 locally, or LINEVPN_SERVER_BUNDLE from CI.'
+      'Requires Python 3.11+ and Go 1.27.5 locally, or LINEVPN_SERVER_BUNDLE from CI.'
     return
   fi
   [[ $# == 0 ]] || { fail 'Use prompts or environment variables, not password arguments.'; return 1; }
@@ -155,12 +160,16 @@ SHA
   ssh_run "cat > '$linevpn_remote/source.tar.gz'" < "$linevpn_tmp/source.tar.gz"
   ssh_run "cat > '$linevpn_remote/source.sha256'" < "$linevpn_tmp/source.sha256"
   ssh_run "cat > '$linevpn_remote/bootstrap.sh'" < "$linevpn_root/scripts/deploy-bootstrap.sh"
-  printf '%s\n%s\n%s\n%s\n' "$linevpn_host" "$linevpn_port" "$linevpn_password" "$linevpn_admin" |
+  # Always send the final line, so older bundles reject the input before running Ansible.
+  printf '%s\n' "$linevpn_host" "$linevpn_port" "$linevpn_password" "$linevpn_admin" "${VPN_PUBLIC_ADMIN:-}" |
     ssh_run "umask 077; cat > '$linevpn_remote/input'"
   printf '%s\n' 'Deploying prebuilt binaries on VPS. Installing packages may take several minutes.'
-  ssh_run "bash '$linevpn_remote/bootstrap.sh' '$linevpn_remote'" </dev/null | tee "$linevpn_tmp/result" | sed '/^LINEVPN_PROFILE_B64=/d; /^LINEVPN_CERT_B64=/d; /^LINEVPN_REALITY_SNI_B64=/d; /^LINEVPN_REMOTE_OK=/d'
+  ssh_run "bash '$linevpn_remote/bootstrap.sh' '$linevpn_remote'" </dev/null | tee "$linevpn_tmp/result" | sed '/^LINEVPN_PROFILE_B64=/d; /^LINEVPN_CERT_B64=/d; /^LINEVPN_REALITY_SNI_B64=/d; /^LINEVPN_PUBLIC_ADMIN=/d; /^LINEVPN_REMOTE_OK=/d'
   grep -qx 'LINEVPN_REMOTE_OK=1' "$linevpn_tmp/result" || { fail 'The server did not confirm successful deployment.'; return 1; }
-  local profile64 cert64 sni64 reality_sni output
+  local profile64 cert64 sni64 reality_sni public_admin output
+  public_admin=$(sed -n 's/^LINEVPN_PUBLIC_ADMIN=//p' "$linevpn_tmp/result")
+  [[ "$public_admin" == true || "$public_admin" == false ]] || { fail 'Missing or invalid public admin mode.'; return 1; }
+  [[ -z ${VPN_PUBLIC_ADMIN:-} || "$public_admin" == "$VPN_PUBLIC_ADMIN" ]] || { fail 'Public admin mode mismatch.'; return 1; }
   profile64=$(sed -n 's/^LINEVPN_PROFILE_B64=//p' "$linevpn_tmp/result")
   cert64=$(sed -n 's/^LINEVPN_CERT_B64=//p' "$linevpn_tmp/result")
   sni64=$(sed -n 's/^LINEVPN_REALITY_SNI_B64=//p' "$linevpn_tmp/result")
@@ -172,11 +181,15 @@ SHA
   install -m 600 "$linevpn_tmp/profile" "$output/vpn1-bootstrap.txt"
   install -m 600 "$linevpn_tmp/certificate" "$output/vpn1-api-cert.pem"
   reality_sni=$(decode64 "$sni64")
-  verify_public "$output/vpn1-api-cert.pem" "$reality_sni"
+  verify_public "$output/vpn1-api-cert.pem" "$reality_sni" "$public_admin"
   local address=$linevpn_host
   [[ "$address" != *:* ]] || address="[$address]"
   printf '\nDeployment verified: authenticated HTTPS API and REALITY TLS listener.\n'
-  printf 'Admin: https://%s:8443/\n' "$address"
+  if [[ "$public_admin" == true ]]; then
+    printf 'Admin: https://%s:8443/\n' "$address"
+  else
+    printf 'Admin: https://127.0.0.1:8444/ (via SSH port forwarding)\n'
+  fi
   printf 'Public API identity (no enrollment key):\n'
   cat "$output/vpn1-bootstrap.txt"
   printf 'Get the current connection profile in Admin > Server profile.\n'

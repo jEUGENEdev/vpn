@@ -25,26 +25,32 @@ class ApplicationResolver(private val context: Context) {
             val packages = pm.getPackagesForUid(uid) ?: return ""
             // Shared UIDs do not identify a unique app. Selective VPN access stays denied.
             if (packages.size != 1) return ""
-            application(packages[0])?.toString() ?: ""
+            application(packages[0], uid)?.toString() ?: ""
         } catch (_: Exception) { "" }
     }
 
-    private fun application(name: String): JSONObject? {
+    private fun application(name: String, expectedUid: Int? = null): JSONObject? {
         val pm = context.packageManager
         val info = pm.getPackageInfo(name, PackageManager.GET_SIGNING_CERTIFICATES)
-        val app = info.applicationInfo ?: return null
+        val app = checkNotNull(info.applicationInfo)
+        check(expectedUid == null || app.uid == expectedUid) { "UID приложения изменился" }
         // An allowlist is enforced by UID. Never admit another package merely
         // because it shares a UID with an approved package.
-        if (app.uid < 10000 || pm.getPackagesForUid(app.uid)?.singleOrNull() != name) return null
-        val signatures = info.signingInfo?.apkContentsSigners ?: return null
-        if (signatures.isEmpty()) return null
+        if (app.uid < 10000) return null
+        // Missing metadata is a failed scan, not evidence of removal. Only
+        // a confirmed shared UID makes an installed package ineligible.
+        val owners = checkNotNull(pm.getPackagesForUid(app.uid))
+        check(name in owners) { "Android не подтвердил владельца UID" }
+        if (owners.size != 1) return null
+        val signatures = checkNotNull(info.signingInfo?.apkContentsSigners)
+        check(signatures.isNotEmpty()) { "Android не подтвердил подпись приложения" }
         val signer = signatures.map { digest(it.toByteArray()) }.sorted().joinToString(":")
         var label = pm.getApplicationLabel(app).toString().ifBlank { name }.take(200)
         // Go bounds UTF-8 bytes, not UTF-16 characters. A long localized label
         // must not make the complete installed-app catalogue invalid.
         while (label.toByteArray(Charsets.UTF_8).size > 200) label = label.dropLast(1)
         return JSONObject().put("id", digest(("android\n$name\n$signer").toByteArray(Charsets.UTF_8)))
-            .put("name", label).put("path", name).put("platform", "android")
+            .put("name", label).put("path", name).put("platform", "android").put("android_uid", app.uid)
     }
 
     fun selected(name: String): JSONObject? {
@@ -72,7 +78,7 @@ class ApplicationResolver(private val context: Context) {
         val result = JSONArray()
         for (app in networkApplications().sortedBy { it.packageName }) {
             try {
-                application(app.packageName)?.let { result.put(it) }
+                application(app.packageName, app.uid)?.let { result.put(it) }
             } catch (_: PackageManager.NameNotFoundException) { /* Uninstalled during enumeration. */ }
         }
         check(result.length() <= 512) { "Слишком много установленных приложений" }
@@ -90,11 +96,12 @@ class ApplicationResolver(private val context: Context) {
         for (i in 0 until requested.length()) {
             val expected = requested.getJSONObject(i)
             val name = expected.getString("path")
-            try {
-                val actual = application(name) ?: continue
-                if (actual.getString("id") != expected.getString("id")) continue
-                builder.addAllowedApplication(name)
-            } catch (_: PackageManager.NameNotFoundException) { /* Not currently installed. */ }
+            val actual = selected(name)
+            check(actual != null && actual.getString("id") == expected.getString("id") &&
+                (!expected.has("android_uid") || actual.getInt("android_uid") == expected.getInt("android_uid"))) {
+                "Android не подтвердил подпись и UID приложения"
+            }
+            builder.addAllowedApplication(name)
         }
     }
     private fun digest(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }

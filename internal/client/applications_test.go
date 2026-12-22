@@ -47,7 +47,7 @@ func TestPublicSuffixHostDoesNotPreventAddressSuggestions(t *testing.T) {
 		c.directFailure(target, app.ID, now)
 		c.directFailure(target, app.ID, now.Add(time.Second))
 		if target == host {
-			_, pendingApps := c.applicationSnapshotLocked()
+			pendingApps := c.State().(map[string]any)["pending_applications"].([]model.Application)
 			if len(pendingApps) != 1 || pendingApps[0].Target != host {
 				t.Fatal("the failed destination must still identify the application")
 			}
@@ -266,7 +266,7 @@ func TestApplicationTrustIsLocalPersistentAndAddressRulesWin(t *testing.T) {
 	}
 	c.ready = true
 	c.config.Profile.AppUUID = "app-credential"
-	if c.routeLocked("example.com", app.ID) != policy.AppVPN || c.routeLocked("example.com", other.ID) != policy.Direct || c.routeLocked("example.com", "") != policy.Direct {
+	if c.routeLocked("example.com", app.ID) != policy.AppVPN || c.routeLocked("example.com", other.ID) != policy.Direct || c.routeLocked("example.com", "") != policy.Block {
 		t.Fatal("app trust widened other applications")
 	}
 	c.config.Profile.Rules = []string{"example.com"}

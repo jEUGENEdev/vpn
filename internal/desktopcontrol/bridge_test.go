@@ -43,7 +43,11 @@ func doRequest(h http.Handler, method, path, token, body string) *httptest.Respo
 }
 func stage(t *testing.T, b *Bridge) map[string]string {
 	t.Helper()
-	w := doRequest(b.Public(http.NotFoundHandler()), "POST", "/local/control/request", "status-token", `{"action":"traffic-mode","data":{"mode":"all"}}`)
+	return stageCommand(t, b, `{"action":"traffic-mode","data":{"mode":"all"}}`)
+}
+func stageCommand(t *testing.T, b *Bridge, body string) map[string]string {
+	t.Helper()
+	w := doRequest(b.Public(http.NotFoundHandler()), "POST", "/local/control/request", "status-token", body)
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())
 	}
@@ -52,6 +56,69 @@ func stage(t *testing.T, b *Bridge) map[string]string {
 		t.Fatal("bad ticket")
 	}
 	return v
+}
+func TestLogoutRequiresConsentAndClearsPreviousTickets(t *testing.T) {
+	b, calls := makeBridge(t)
+	h := b.Public(http.NotFoundHandler())
+	if doRequest(h, "POST", "/local/control/request", "status-token", `{"action":"logout","data":{}}`).Code != 400 {
+		t.Fatal("logout without confirmation staged")
+	}
+	approve := func(ticket map[string]string, expected string, allow bool) {
+		t.Helper()
+		prompt := b.Operator("operator", func(_ context.Context, summary string) (bool, error) {
+			if !strings.Contains(summary, expected) {
+				t.Fatal("approval prompt did not describe the requested action")
+			}
+			return allow, nil
+		})
+		body, _ := json.Marshal(ticket)
+		if doRequest(prompt, "POST", "/local/control/confirm", "operator", string(body)).Code != 200 {
+			t.Fatal("approval failed")
+		}
+	}
+	result := func(ticket map[string]string) int {
+		return doRequest(h, "GET", "/local/control/result/"+ticket["id"], ticket["receipt"], "").Code
+	}
+	private := t.TempDir()
+	key, err := loadSettingsKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.settingsKey = key
+	token := key.issue(time.Now())["token"].(string)
+	prior := stageCommand(t, b, `{"action":"register","data":{"login":"tester"}}`)
+	approve(prior, "Создать аккаунт", true)
+	pending := stageCommand(t, b, `{"action":"login","data":{"access_key":"fixture-only"}}`)
+	const logout = `{"action":"logout","data":{"confirm":true}}`
+	const title = "Выйти и удалить профиль и ключи с этого устройства"
+	approve(stageCommand(t, b, logout), title, false)
+	if !b.settingsKey.accepts(token, time.Now()) || calls.Load() != 1 || result(prior) != 200 || result(pending) != 202 {
+		t.Fatal("cancellation affected previous tickets or executed logout")
+	}
+	exit := stageCommand(t, b, logout)
+	approve(exit, title, true)
+	if calls.Load() != 2 || result(exit) != 200 || result(prior) != 404 || result(pending) != 404 {
+		t.Fatal("logout failed to isolate previous credentials and commands")
+	}
+	if doRequest(h, "POST", settingsPrefix+"vpn", token, "{}").Code != 401 {
+		t.Fatal("previous settings session could still change the next profile")
+	}
+	reloaded, err := loadSettingsKey(private)
+	if err != nil || reloaded.accepts(token, time.Now()) || !reloaded.accepts(b.settingsKey.issue(time.Now())["token"].(string), time.Now()) {
+		t.Fatal("logout did not persist revocation across service restarts")
+	}
+	// A failed key replacement must not leave the next profile open to old grants.
+	if err := os.Remove(filepath.Join(private, "settings.key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(private, "settings.key"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	failed := stageCommand(t, b, logout)
+	approve(failed, title, true)
+	if calls.Load() != 2 || b.pending[failed["id"]].Status != http.StatusServiceUnavailable {
+		t.Fatal("executed logout after failure to revoke delegated permissions")
+	}
 }
 func TestPublicTokenAndReceiptNeverAuthorizeMutation(t *testing.T) {
 	b, calls := makeBridge(t)

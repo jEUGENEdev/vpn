@@ -30,9 +30,9 @@ type Request struct {
 	FailedDevices map[string]time.Time `json:"failed_devices,omitempty"`
 	AccountID     string               `json:"account_id"`
 	Target        string               `json:"target"`
-	FirstSeen     time.Time            `json:"first_seen"`
-	LastSeen      time.Time            `json:"last_seen"`
-	Count         int                  `json:"count"`
+	FirstSeen     time.Time            `json:"first_seen,omitzero"`
+	LastSeen      time.Time            `json:"last_seen,omitzero"`
+	Count         int                  `json:"count,omitempty"`
 	Dismissed     bool                 `json:"dismissed"`
 	Sources       []ApplicationInfo    `json:"sources,omitempty"`
 	Unknown       bool                 `json:"unknown_source,omitempty"`

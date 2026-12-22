@@ -10,8 +10,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 
-from desktop_control_fixture import state as public_state
+from desktop_control_fixture import operator_session, owner_state, state as public_state
 
 assert os.environ.get('GITHUB_ACTIONS') == 'true', 'Use a disposable CI host'
 mac = platform.system() == 'Darwin'
@@ -21,14 +22,17 @@ os.chdir(root)
 installer = pathlib.Path(sys.argv[1]).resolve()
 data = pathlib.Path('/var/lib/linevpn') if mac else pathlib.Path(os.environ['PROGRAMDATA']) / 'LineVPN'
 app = pathlib.Path('/Applications/Сеть.app') if mac else pathlib.Path(os.environ['ProgramFiles']) / 'LineVPN'
-agent = pathlib.Path('/Library/Application Support/LineVPN/linevpn-agent') if mac else app / 'resources/agent/linevpn-agent.exe'
+agent = pathlib.Path('/Library/Application Support/LineVPN/set-agent') if mac else app / 'resources/agent/set-agent.exe'
+legacy_agent = agent.with_name('linevpn-agent' if mac else 'linevpn-agent.exe')
 manager = root / 'build/macos-tested-setup.app/Contents/Resources/manage.sh'
 log = root / ('build/macos-clean-install.log' if mac else 'build/windows-clean-install.log')
 
 
-def operation(action, expect_success=True, repair=False, package=None):
+def operation(action, expect_success=True, repair=False, package=None, headless=False):
     if mac:
         command = ['bash', str(manager), action]
+        if action == 'install' and not headless:
+            command.append(sys.argv[2])  # Initiating user before sudo.
     else:
         command = ['msiexec.exe', '/fa' if repair else ('/i' if action == 'install' else '/x'), str(package or installer), '/qn', '/norestart', '/l*v', str(log)]
     with log.open('ab') if mac else open(os.devnull, 'wb') as output:
@@ -40,6 +44,7 @@ def operation(action, expect_success=True, repair=False, package=None):
 
 
 def ready():
+    assert agent.is_file() and not legacy_agent.exists(), 'Wrong agent payload'
     deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
         try:
@@ -52,11 +57,21 @@ def ready():
     raise AssertionError('Fresh installation did not start a working tunnel and guard')
 
 
+def assert_revoked(token):
+    try:
+        public_state(data, token)
+    except urllib.error.HTTPError as error:
+        assert error.code == 401, 'Unexpected response for a revoked credential'
+        return
+    raise AssertionError('Previous installation still has status access')
+
+
 def removed():
     assert not data.exists(), 'Private credentials/state survived uninstall'
     assert not app.exists(), 'Installed application survived uninstall'
-    assert not agent.exists(), 'Service payload survived uninstall'
+    assert not agent.exists() and not legacy_agent.exists(), 'Service payload survived uninstall'
     if mac:
+        assert not (agent.parent / 'desktop-operator.json').exists()
         assert not pathlib.Path('/Library/LaunchDaemons/dev.linevpn.agent.plist').exists()
         assert subprocess.run(['launchctl', 'print', 'system/dev.linevpn.agent'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
     else:
@@ -67,6 +82,8 @@ def removed():
 
 ready()
 old_token = (data / 'ui-token').read_bytes()
+old_status = operator_session(data)['status_token']
+assert '1.1.1.1' in owner_state(data)['pending_protection'], 'Missing pre-uninstall rule'
 (data / 'clean-install-sentinel').write_text('must disappear')
 # Neither repeat /i nor explicit /fa may change an existing installation.
 operation('install', expect_success=False)
@@ -95,14 +112,21 @@ operation('uninstall')
 if gui is not None:
     gui.wait(timeout=15)
 removed()
-operation('install')
-state = ready()
-assert (data / 'ui-token').read_bytes() != old_token, 'Old UI session reused'
-assert not (data / 'clean-install-sentinel').exists()
-assert not state.get('account_id') and not state.get('server'), 'Old profile restored'
-assert not state.get('pending_protection'), 'Old local rules restored'
 if not mac:
-    for name in ('Сеть.exe', 'resources/app.asar', 'resources/agent/linevpn-agent.exe'):
+    # Simulate a leftover file after explicit removal of an older MSI.
+    legacy_agent.parent.mkdir(parents=True)
+    legacy_agent.write_bytes(b'legacy fixture')
+operation('install')
+ready()
+assert (data / 'ui-token').read_bytes() != old_token, 'Old UI session reused'
+assert_revoked(old_token.decode().strip())
+assert_revoked(old_status)
+state = owner_state(data)
+assert not (data / 'clean-install-sentinel').exists()
+assert not state['account_id'] and not state['server'], 'Old profile restored'
+assert not state['pending_protection'], 'Old local rules restored'
+if not mac:
+    for name in ('Сеть.exe', 'resources/app.asar', 'resources/agent/set-agent.exe'):
         assert hashlib.sha256((app / name).read_bytes()).digest() == hashlib.sha256((root / 'apps/desktop/dist/win-unpacked' / name).read_bytes()).digest(), f'Stale installed payload: {name}'
     shortcut_json = subprocess.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', r'''
 $ErrorActionPreference = 'Stop'
@@ -151,6 +175,8 @@ with socket.socket() as blocker:
     if mac:
         operation('uninstall')  # Apple Installer can leave a partial payload.
     removed()  # Windows rollback must have removed its newly created state.
-operation('install')
+operation('install', headless=mac)
 ready()
+if mac:
+    assert not (agent.parent / 'desktop-operator.json').exists(), 'Unattended install delegated access'
 print('PASS: repair rejected; uninstall clears state/network; fresh session and payload; missing agent can be removed')

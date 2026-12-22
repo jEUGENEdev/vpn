@@ -99,6 +99,9 @@ func (s *Server) enrollChoiceAuthorized(choice deviceChoice, pairHash string, au
 		}
 		if device.ID == "" {
 			device.Device = model.Device{ID: secure.UUID(), AccountID: account, Platform: choice.Platform, Created: time.Now()}
+		} else {
+			// Reauthentication can reuse a device ID, but starts a new session.
+			forgetDeviceReports(st, device.ID)
 		}
 		device.Name = name
 		device.Revoked = false
@@ -141,11 +144,15 @@ func deleteDevice(st *store.State, device store.Device) {
 			delete(st.Pairs, key)
 		}
 	}
+	forgetDeviceReports(st, device.ID)
+}
+
+func forgetDeviceReports(st *store.State, id string) {
+	now := time.Now()
 	for key, request := range st.Requests {
-		if _, ok := request.FailedDevices[device.ID]; ok {
-			delete(request.FailedDevices, device.ID)
-			request.DirectFailed = len(request.FailedDevices) > 0
-			st.Requests[key] = request
+		if _, ok := request.FailedDevices[id]; ok && !request.Dismissed {
+			delete(request.FailedDevices, id)
+			pruneDiscovery(st, key, request, now)
 		}
 	}
 }

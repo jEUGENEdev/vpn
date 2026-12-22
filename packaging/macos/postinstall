@@ -31,7 +31,7 @@ if [[ -z "$vpn_uid" ]]; then
 fi
 mkdir -p /var/lib/linevpn
 chmod 711 /var/lib/linevpn
-if /bin/launchctl print system/dev.linevpn.agent >/dev/null 2>&1 || /usr/bin/pgrep -f '^(/bin/(bash|sh) )?/Library/Application Support/LineVPN/(linevpn-agent|service-wrapper\.sh)( |$)' >/dev/null 2>&1; then
+if /bin/launchctl print system/dev.linevpn.agent >/dev/null 2>&1 || /usr/bin/pgrep -f '^(/bin/(bash|sh) )?/Library/Application Support/LineVPN/(set-agent|linevpn-agent|service-wrapper\.sh)( |$)' >/dev/null 2>&1; then
   echo 'A previous Сеть service is still running; refusing to start a second instance.' >&2
   exit 1
 fi
@@ -59,4 +59,4 @@ fi
 /bin/launchctl bootstrap system /Library/LaunchDaemons/dev.linevpn.agent.plist
 # A registered launchd job may still fail during startup. Check the authenticated
 # API before reporting success; leave saved policy and protection untouched.
-'/Library/Application Support/LineVPN/linevpn-agent' -data /var/lib/linevpn -check-service
+'/Library/Application Support/LineVPN/set-agent' -data /var/lib/linevpn -check-service

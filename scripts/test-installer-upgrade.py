@@ -70,7 +70,7 @@ class VersionTests(unittest.TestCase):
             root = Path(directory)
             payload = root / 'payload'
             (payload / 'resources/agent').mkdir(parents=True)
-            (payload / 'resources/agent/linevpn-agent.exe').write_bytes(b'agent')
+            (payload / 'resources/agent/set-agent.exe').write_bytes(b'agent')
             (payload / 'Сеть.exe').write_bytes(b'gui')
             output = root / 'package.wxs'
             def generate():
@@ -117,6 +117,18 @@ class VersionTests(unittest.TestCase):
             self.assertEqual((operator.get('Root'), operator.get('Value')), ('HKLM', '[UserSID]'))
             self.assertIsNone(first.find('.//w:StandardDirectory[@Id="CommonAppDataFolder"]', ns), 'user state must remain outside MSI ownership')
             self.assertEqual(len(first.findall('.//w:ServiceInstall', ns)), 1)
+            agent = payload / 'resources/agent/set-agent.exe'
+            component = first.find('.//w:Component[w:ServiceInstall]', ns)
+            self.assertEqual(component.find('w:ServiceInstall', ns).get('Name'), 'LineVPN')
+            self.assertEqual(component.find('w:ServiceControl', ns).get('Name'), 'LineVPN')
+            self.assertEqual(Path(component.find('w:File[@Id="Agent"]', ns).get('Source')), agent)
+            self.assertEqual(Path(p.find('w:Binary[@Id="InstallerAgent"]', ns).get('SourceFile')), agent)
+            legacy = agent.with_name('linevpn-agent.exe')
+            legacy.write_bytes(b'old agent')
+            mixed = subprocess.run([sys.executable, str(ROOT / 'packaging/windows/package.py'), str(payload), str(output)],
+                                   text=True, capture_output=True)
+            self.assertNotEqual(mixed.returncode, 0)
+            self.assertIn(legacy.name, mixed.stderr)
             self.assertEqual(first.find('.//w:ServiceInstall', ns).get('Vital'), 'yes',
                              'service registration must fail the installation instead of leaving a GUI-only product')
             ready = first.find('.//w:CustomAction[@Id="CheckServiceReady"]', ns)
@@ -247,7 +259,7 @@ elif name == 'pgrep':
 elif name == 'pkill':
     if 'Contents/MacOS' not in sys.argv[-1]:
         (root/'worker-stopped').touch()
-elif name == 'linevpn-agent':
+elif name == 'set-agent':
     if '-check-service' in sys.argv:
         sys.exit(int(os.environ.get('READINESS_CODE', '0')))
     sys.exit(int(os.environ.get('RECOVERY_CODE', '0')))
@@ -315,7 +327,7 @@ class MacOSScriptTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.commands = self.root / 'commands'
         self.commands.mkdir()
-        names = ['pkgutil', 'PlistBuddy', 'pgrep', 'pkill', 'launchctl', 'id', 'dscl', 'sleep', 'linevpn-agent', 'pfctl', 'uname', 'sysctl', 'installer']
+        names = ['pkgutil', 'PlistBuddy', 'pgrep', 'pkill', 'launchctl', 'id', 'dscl', 'sleep', 'set-agent', 'pfctl', 'uname', 'sysctl', 'installer']
         for name in names:
             file = self.commands / name
             file.write_text('#!' + sys.executable + '\n' + FAKE_COMMAND)
@@ -326,7 +338,7 @@ class MacOSScriptTests(unittest.TestCase):
         self.applications.mkdir()
         self.support = self.root / 'support'
         self.support.mkdir()
-        (self.support / 'linevpn-agent').symlink_to(self.commands / 'linevpn-agent')
+        (self.support / 'set-agent').symlink_to(self.commands / 'set-agent')
         self.files = {
             'profile.json': b'{"profile":{"device_id":"existing-device","token":"fixture","rules":["example.org"]},"vpn_disabled":true}',
             'applications.json': b'{"fixture":{"decision":"trusted"}}',
@@ -349,7 +361,7 @@ class MacOSScriptTests(unittest.TestCase):
             source = source.replace('__UI_LINEVPN__', 'LineVPN')
             source = source.replace('/Library/LaunchDaemons/', str(self.root) + '/LaunchDaemons/')
             source = source.replace('/var/run/', str(self.root) + '/').replace('/var/log/', str(self.root) + '/')
-            source = source.replace("'/Library/Application Support/LineVPN/linevpn-agent'", str(self.commands / 'linevpn-agent'))
+            source = source.replace("'/Library/Application Support/LineVPN/set-agent'", str(self.commands / 'set-agent'))
             for command in names:
                 for prefix in ('/usr/bin/', '/usr/sbin/', '/bin/', '/sbin/', '/usr/libexec/'):
                     source = source.replace(prefix + command, str(self.commands / command))
@@ -436,6 +448,24 @@ class MacOSScriptTests(unittest.TestCase):
         self.assertTrue(any(call[0] == 'pkill' and 'Contents/MacOS' not in call[-1] for call in self.trace()))
         self.assertFalse(any('-recover-network' in call for call in self.trace()))
 
+    def test_old_and_new_agent_matches_are_scoped_to_the_install_directory(self):
+        import shutil
+        self.support.rename(self.root / 'saved-support')
+        shutil.rmtree(self.data)
+        self.assertEqual(self.run_script('preinstall').returncode, 0)
+        (self.root / 'saved-support').rename(self.support)
+        self.assertEqual(self.run_script('postinstall').returncode, 0)
+        self.assertEqual(self.run_script('stop-service.sh', ORPHAN_WORKER='1').returncode, 0)
+        patterns = [call[-1] for call in self.trace()
+                    if call[0] in ('pgrep', 'pkill') and 'Contents/MacOS' not in call[-1]]
+        self.assertGreaterEqual(len(patterns), 3)
+        for pattern in set(patterns):
+            for name in ('set-agent', 'linevpn-agent', 'service-wrapper.sh'):
+                command = f'{self.support}/{name} -data /var/lib/linevpn'
+                self.assertEqual(subprocess.run(['grep', '-Eq', pattern], input=command, text=True).returncode, 0, command)
+            for command in ('/tmp/set-agent', f'{self.support}/set-agent-other', f'{self.support}/linevpn-agent.bak'):
+                self.assertEqual(subprocess.run(['grep', '-Eq', pattern], input=command, text=True).returncode, 1, command)
+
     def test_stop_helper_matches_nested_electron_processes_only_in_our_bundles(self):
         self.assertEqual(self.run_script('stop-service.sh').returncode, 0)
         pattern = next(call[-1] for call in self.trace() if call[0] == 'pkill' and 'Contents/MacOS' in call[-1])
@@ -488,14 +518,14 @@ class MacOSScriptTests(unittest.TestCase):
     def test_directory_read_error_stops_before_network_or_process_changes(self):
         result = self.run_script('uninstall.sh', DIRECTORY_LIST_ERROR='1')
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(call[0] in ('pkill', 'launchctl', 'linevpn-agent') for call in self.trace()))
+        self.assertFalse(any(call[0] in ('pkill', 'launchctl', 'set-agent') for call in self.trace()))
 
     def test_shared_service_id_is_not_deleted_or_reused(self):
         for script in ('uninstall.sh', 'postinstall'):
             result = self.run_script(script, SHARED_SERVICE_ID='1')
             self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any('-delete' in call or '-create' in call for call in self.trace()))
-        self.assertFalse(any(call[0] in ('pkill', 'launchctl', 'linevpn-agent') for call in self.trace()))
+        self.assertFalse(any(call[0] in ('pkill', 'launchctl', 'set-agent') for call in self.trace()))
 
     def test_incomplete_directory_record_is_not_treated_as_absent(self):
         for script in ('uninstall.sh', 'postinstall'):
@@ -511,12 +541,12 @@ class MacOSScriptTests(unittest.TestCase):
     def test_postinstall_rejects_foreign_account_before_creating_state_or_starting(self):
         result = self.run_script('postinstall', FOREIGN_ACCOUNT='1')
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(call[0] in ('pfctl', 'launchctl', 'linevpn-agent') for call in self.trace()))
+        self.assertFalse(any(call[0] in ('pfctl', 'launchctl', 'set-agent') for call in self.trace()))
 
     def test_postinstall_rejects_foreign_group(self):
         result = self.run_script('postinstall', FOREIGN_GROUP='1')
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any(call[0] in ('pfctl', 'launchctl', 'linevpn-agent') for call in self.trace()))
+        self.assertFalse(any(call[0] in ('pfctl', 'launchctl', 'set-agent') for call in self.trace()))
 
     def test_retained_account_allows_fresh_install_without_old_credentials(self):
         result = self.run_script('uninstall.sh', DELETE_USER_ERROR='eDSPermissionError')
@@ -524,7 +554,7 @@ class MacOSScriptTests(unittest.TestCase):
         self.assertEqual(self.run_script('preinstall').returncode, 0)
         # Simulate Apple's payload copy between preinstall and postinstall.
         self.support.mkdir()
-        (self.support / 'linevpn-agent').symlink_to(self.commands / 'linevpn-agent')
+        (self.support / 'set-agent').symlink_to(self.commands / 'set-agent')
         result = self.run_script('postinstall')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.data.is_dir())
@@ -557,7 +587,7 @@ class MacOSScriptTests(unittest.TestCase):
     def test_failed_recovery_keeps_installed_files(self):
         result = self.run_script('uninstall.sh', RECOVERY_CODE='1')
         self.assertNotEqual(result.returncode, 0)
-        self.assertTrue((self.support / 'linevpn-agent').exists())
+        self.assertTrue((self.support / 'set-agent').exists())
 
     def test_uninstall_rejects_foreign_bundle_before_touching_state(self):
         foreign = self.bundle('Сеть.app', identifier='org.example.other')
@@ -565,7 +595,7 @@ class MacOSScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(foreign.exists())
         self.assertTrue(self.support.exists())
-        self.assertFalse(any(call[0] in ('pkill', 'launchctl', 'linevpn-agent') for call in self.trace()))
+        self.assertFalse(any(call[0] in ('pkill', 'launchctl', 'set-agent') for call in self.trace()))
 
     def test_uninstall_does_not_delete_an_unexpected_system_account(self):
         result = self.run_script('uninstall.sh', FOREIGN_ACCOUNT='1')
@@ -606,7 +636,7 @@ class MacOSScriptTests(unittest.TestCase):
             (self.root / f'payload-{arch}.pkg').write_bytes(b'fixture')
             recovery = self.root / f'recovery-{arch}'
             if not recovery.exists():
-                recovery.symlink_to(self.commands / 'linevpn-agent')
+                recovery.symlink_to(self.commands / 'set-agent')
         return subprocess.run(['bash', str(self.root / 'manage.sh'), action, *args],
                               env=dict(self.env, **env), text=True, capture_output=True, timeout=15)
 
@@ -623,8 +653,20 @@ class MacOSScriptTests(unittest.TestCase):
             self.assertIn(str(self.root / f'payload-{expected}.pkg'), call)
         self.assertFalse(any('-recover-network' in call for call in self.trace()))
 
+    def test_manager_removes_legacy_agent_using_dmg_copy(self):
+        (self.support / 'set-agent').unlink()
+        legacy = self.support / 'linevpn-agent'
+        legacy.write_text('#!/bin/sh\nexit 99\n')
+        legacy.chmod(0o755)
+        result = self.run_manager('uninstall', ORPHAN_WORKER='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(c[0].startswith('recovery-') and '-recover-network' in c for c in self.trace()))
+        self.assertFalse(self.support.exists())
+        self.assertFalse(self.data.exists())
+        self.assertEqual(self.run_script('preinstall').returncode, 0)
+
     def test_manager_can_remove_broken_old_install_without_its_scripts(self):
-        (self.support / 'linevpn-agent').unlink()
+        (self.support / 'set-agent').unlink()
         (self.support / 'uninstall.sh').write_text('exit 99\n')
         result = self.run_manager('uninstall', STOP_POLLS='2')
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -11,7 +11,7 @@ for vpn_path in /Applications/Сеть.app /Applications/LineVPN.app \
 done
 if /usr/sbin/pkgutil --pkg-info dev.linevpn.service >/dev/null 2>&1 ||
    /bin/launchctl print system/dev.linevpn.agent >/dev/null 2>&1 ||
-   /usr/bin/pgrep -f '^(/bin/(bash|sh) )?/Library/Application Support/LineVPN/(linevpn-agent|service-wrapper\.sh)( |$)' >/dev/null; then
+   /usr/bin/pgrep -f '^(/bin/(bash|sh) )?/Library/Application Support/LineVPN/(set-agent|linevpn-agent|service-wrapper\.sh)( |$)' >/dev/null; then
   echo 'Прежняя установка ещё зарегистрирована. Сначала выберите «Удалить» в этом установщике.' >&2
   exit 1
 fi

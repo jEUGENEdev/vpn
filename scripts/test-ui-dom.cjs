@@ -33,6 +33,10 @@ function load(name, scripts) {
   w.HTMLDialogElement.prototype.close = function(value) { this.returnValue = value; this.open = false; this.dispatchEvent(new w.Event('close')); };
   w.sessionStorage.setItem(name === 'client' ? 'local-token' : 'admin-token','test-only');
   w.fetch = async (url, options) => {
+    if (name === 'admin' && url === 'panel.html') {
+      assert.equal(options.headers.Authorization, 'Bearer test-only');
+      return {ok:true,status:200,text:async () => fs.readFileSync(path.join(root,name,url),'utf8')};
+    }
     if (options.method === 'POST') {
       const body = JSON.parse(options.body);
       writes.push({url,body});
@@ -51,6 +55,167 @@ function input(w, id, value) {
   assert.equal(w.document.activeElement, node, id + ' must be visible and focusable');
 }
 function visible(w, selector) { return [...w.document.querySelectorAll(selector)].filter(node => !node.hidden); }
+
+async function testDualVPN() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window, d=w.document;
+  const get=id=>d.getElementById(id);
+  const state={...copy(fixture),native_app_scope:true,traffic_mode:'selective',secondary_configured:false};
+  state.applications[0].decision='denied';
+  state.applications[1].decision='trusted';
+  const actions=[];
+  const select=mode=>{get('traffic-mode').value=mode; return get('traffic-mode').onchange()};
+  const secret='vless://test-only@8.8.8.8:443';
+  let rejectImport=false;
+  try {
+    await tick();
+    w.LineBridge={theme(){}};
+    w.fetch=async(path,options)=>{
+      if (options.method==='POST') {
+        const data=JSON.parse(options.body);
+        actions.push([path,data]);
+        if (path==='/local/secondary-vpn') {
+          if(rejectImport)return {ok:false,json:async()=>({error:'Ошибка профиля'})};
+          state.secondary_configured=!data.remove;
+          state.secondary_external=data.app_id?{app_id:data.app_id,port:data.port,endpoint:data.endpoint}:null;
+          if(!data.remove)state.traffic_mode='dual';
+        }
+        if(path==='/local/traffic-mode')state.traffic_mode=data.mode;
+      }
+      return {ok:true,json:async()=>copy(state)};
+    };
+    await w.eval('update()');
+    assert.ok(get('traffic-mode').querySelector('[value="dual"]'),'missing dual mode');
+    const dialog=get('secondary-dialog'), field=get('secondary-uri');
+    assert.equal(field.type,'password');
+    assert.equal(field.autocomplete,'off');
+    const submit=()=>get('secondary-form').onsubmit({preventDefault(){}});
+    await select('dual');
+    assert.equal(dialog.open,true);
+    assert.match(dialog.textContent,/всех приложений/);
+    const chooseLink=()=>get('secondary-link-tab').click();
+    const apps=get('secondary-app'), port=get('secondary-port'), endpoint=get('secondary-endpoint');
+    assert.equal(get('secondary-app-tab').getAttribute('aria-pressed'),'true');
+    assert.equal(field.disabled,true);
+    assert.ok(apps.options[1].textContent.includes(app.name)&&apps.options[1].textContent.includes(app.path));
+    assert.deepEqual([...apps.options].map(o=>o.value),['',app.id],'trusted app can be selected as proxy');
+    assert.match(get('secondary-scope').textContent,/SOCKS5/);
+    chooseLink();
+    assert.equal(apps.disabled,true);
+    assert.equal(field.disabled,false);
+    field.value=secret;
+    await w.eval('update()');
+    assert.equal(field.value,secret,'status polling reset input');
+    get('secondary-cancel').click();
+    assert.equal(field.value,'');
+    assert.equal(get('traffic-mode').value,'selective');
+    assert.deepEqual(actions,[]);
+    await select('dual');
+    apps.value=app.id;port.value='65536';endpoint.value='[2606:4700:4700::1111]:443';
+    await submit();
+    assert.equal(dialog.open,true);
+    assert.deepEqual(actions,[]);
+    port.value='10808';
+    await w.eval('update()');
+    assert.equal(apps.value,app.id);
+    await submit();
+    assert.deepEqual(actions.shift(),['/local/secondary-vpn',{app_id:app.id,port:10808,endpoint:'[2606:4700:4700::1111]:443',confirm:true}]);
+    assert.match(get('traffic-mode-description').textContent,/Browser/);
+    assert.match(get('traffic-mode-description').textContent,/10808/);
+    assert.match(get('applications-list').firstElementChild.textContent,/SOCKS5/);
+    get('secondary-edit').click();
+    assert.equal(apps.value,app.id);
+    assert.equal(endpoint.value,state.secondary_external.endpoint);
+    assert.equal(port.value,'10808');
+    chooseLink();
+    field.value=' '+secret+' ';
+    await submit();
+    assert.deepEqual(actions.shift(),['/local/secondary-vpn',{uri:secret,confirm:true}]);
+    assert.equal(dialog.open,false);
+    assert.equal(field.value,'');
+    assert.equal(get('traffic-mode').value,'dual');
+    assert.equal(get('secondary-remove').disabled,true);
+    assert.equal(get('guard-warning').hidden,true);
+    assert.match(get('other-route-description').textContent,/второй VPN/);
+    assert.doesNotMatch(get('traffic-mode-description').textContent,/обычный DNS/);
+    const denied=get('applications-list').firstElementChild;
+    assert.doesNotMatch(denied.textContent,/Вне VPN/);
+    assert.match(denied.textContent,/второй VPN/);
+    state.vpn_issues=[{target:'example.org',port:443,route:'secondary',at:new Date().toISOString()}];
+    await w.eval('update()');
+    assert.match(get('vpn-issues-list').textContent,/второй VPN/i);
+    assert.ok(!d.body.textContent.includes(secret));
+    for (const storage of [w.localStorage,w.sessionStorage])assert.ok(!JSON.stringify(storage).includes(secret));
+    state.secondary_unavailable=true;
+    state.secondary_configured=false;
+    await w.eval('update()');
+    assert.equal(get('secondary-actions').hidden,false);
+    assert.equal(get('secondary-edit').disabled,false);
+    assert.equal(get('secondary-warning').hidden,false);
+    assert.match(get('secondary-warning').textContent,/Замените/);
+    assert.notEqual(get('status-badge').dataset.status,'ready');
+    get('secondary-edit').click();
+    chooseLink();
+    assert.equal(field.value,'');
+    field.value=secret;
+    rejectImport=true;
+    await submit();
+    assert.equal(field.value,'');
+    assert.equal(get('traffic-mode').value,'dual');
+    assert.match(get('toast').textContent,/Ошибка профиля/);
+    assert.equal(get('secondary-warning').hidden,false);
+    rejectImport=false;
+    state.secondary_unavailable=false;
+    get('secondary-edit').click();
+    chooseLink();
+    field.value=secret;
+    await submit();
+    assert.equal(get('secondary-warning').hidden,true);
+    assert.equal(get('secondary-actions').hidden,false);
+    assert.equal(get('traffic-mode').value,'dual');
+    actions.length=0;
+    let change=select('selective');get('confirm').close('ok');await change;
+    assert.equal(get('secondary-remove').disabled,false);
+    change=select('dual');
+    assert.match(get('confirm-description').textContent,/второй VPN/);
+    get('confirm').close('cancel');await change;
+    change=select('dual');get('confirm').close('ok');await change;
+    assert.equal(get('traffic-mode').value,'dual');
+    assert.deepEqual(actions.pop(),['/local/traffic-mode',{mode:'dual'}]);
+    change=select('all');get('confirm').close('ok');await change;
+    const remove=get('secondary-remove').onclick();get('confirm').close('ok');await remove;
+    assert.deepEqual(actions.pop(),['/local/secondary-vpn',{remove:true,confirm:true}]);
+    assert.equal(get('secondary-actions').hidden,true);
+    assert.equal(get('traffic-mode').value,'all');
+    state.applications=[];
+    await w.eval('update()');
+    await select('dual');
+    assert.equal(get('secondary-save').disabled,true);
+    assert.match(get('secondary-empty').textContent,/Приложения/);
+    chooseLink();
+    assert.equal(get('secondary-save').disabled,false);
+  } finally {w.close()}
+}
+
+async function testLimitedStatus() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window, d=w.document;
+  try {
+    await tick();
+    const health={limited:true,vpn_enabled:true,tunnel:true,guard:true};
+    w.linevpn={request:async()=>health,notify:()=>assert.fail('private notification in limited mode')};
+    await w.eval('update()');
+    assert.equal(d.querySelector('.shell').hidden,true);
+    assert.equal(d.getElementById('limited-status').hidden,false);
+    assert.match(d.getElementById('limited-heading').textContent,/запущены/);
+    health.power_error='network_error';
+    await w.eval('update()');
+    assert.match(d.getElementById('limited-heading').textContent,/Ошибка/);
+    delete w.linevpn;
+    await w.eval('update()');
+    assert.equal(d.getElementById('limited-status').hidden,true);
+    assert.equal(d.querySelector('.shell').hidden,false);
+    assert.equal(d.getElementById('dashboard').hidden,false);
+  } finally {w.close()}
+}
 
 async function testApplicationPicker() {
   const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window, d=w.document;
@@ -72,6 +237,15 @@ async function testApplicationPicker() {
     };
     await w.eval('update()');
     assert.equal(get('add-application').hidden,false);
+    assert.equal(get('catalogue-warning').hidden,true);
+    state.catalogue_error='PackageManager <img src=x>';
+    await w.eval('update()');
+    assert.equal(get('catalogue-warning').hidden,false);
+    assert.equal(get('catalogue-warning').children.length,0);
+    assert.match(get('catalogue-warning').textContent,/Повторяем автоматически/);
+    delete state.catalogue_error;
+    await w.eval('update()');
+    assert.equal(get('catalogue-warning').textContent,'');
     w.eval("view('applications')");
     await get('add-application').onclick();
     assert.equal(get('package-picker').open,true);
@@ -126,6 +300,8 @@ async function testQueuedConfirmation(w, confirm) {
 }
 
 (async () => {
+  await testDualVPN();
+  await testLimitedStatus();
   await testApplicationPicker();
   const client = load('client',['traffic.js','activity.js','app.js']);
   const w = client.window, d = w.document, $ = id => d.getElementById(id);
@@ -275,6 +451,7 @@ async function testQueuedConfirmation(w, confirm) {
   const admin = load('admin',['app.js']);
   const a = admin.window, ad = a.document;
   try {
+    assert.equal(ad.querySelector('#accounts, #profile-view, #key-result, [data-filter]'),null);
     await tick();
     await testQueuedConfirmation(a,a.confirm);
     ad.querySelector('[data-filter="all"]').click();
@@ -298,7 +475,14 @@ async function testQueuedConfirmation(w, confirm) {
     assert.match(ad.getElementById('accounts').textContent,/Ничего не найдено/);
     input(a,'accounts-search','');
     assert.equal(ad.querySelectorAll('#accounts > .list-row').length,2);
+    a.fetch = async () => ({status:401,ok:false,json:async () => ({})});
+    await a.eval('refresh()');
+    assert.equal(ad.getElementById('login-card').hidden,false);
+    assert.equal(ad.querySelector('#accounts, #server-profile, #issued-key'),null);
+    assert.equal(a.sessionStorage.getItem('admin-token'),null);
   } finally { a.close(); }
+  await testPollingBackpressure();
+  await testDesktopRecovery();
   await testCombinedAuthentication();
   await testReopenedConfirmation();
   console.log('DOM checks passed: sources, historical search, every list, stable polling, correct action targets and safe text rendering.');
@@ -307,9 +491,10 @@ async function testQueuedConfirmation(w, confirm) {
 async function testReopenedConfirmation() {
   for (const name of ['client', 'admin']) {
     const dom=load(name,name==='client'?['traffic.js','activity.js','app.js']:['app.js']);
-    const w=dom.window,d=w.document.getElementById('confirm'),queued=[];
+    const w=dom.window,queued=[];
     try {
       await tick();
+      const d=w.document.getElementById('confirm');
       // Native dialog.close queues its event; a user can reopen before it runs.
       d.close=function(value){this.returnValue=value;this.open=false;queued.push(()=>this.dispatchEvent(new w.Event('close')))};
       const submit=value=>{
@@ -330,6 +515,45 @@ async function testReopenedConfirmation() {
       assert.equal(await escaped,false,'Escape approved the action');
     } finally { w.close(); }
   }
+}
+
+async function testDesktopRecovery() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window;
+  const $=id=>w.document.getElementById(id);
+  const state={...copy(fixture),device:{platform:'windows'},vpn_enabled:true,fail_closed:true,guard:false,tunnel:true,status:'ready'};
+  const calls=[];
+  let unavailable=false;
+  w.fetch=async (url,options)=>{
+    if(unavailable)throw Error('restarting');
+    if(options.method==='POST'){
+      calls.push({url,body:JSON.parse(options.body)});
+      Object.assign(state,{power_error:'',status:'ready',tunnel:true,guard:true});
+    }
+    return {ok:true,json:async()=>copy(state)};
+  };
+  try {
+    await w.eval('update()');
+    assert.notEqual($('status-label').textContent,'ЗАЩИТА ВКЛЮЧЕНА','fail_closed does not confirm the OS filter');
+    assert.match($('network-status').textContent,/включить VPN.*Фильтр не подтверждён.*TUN готов/);
+    Object.assign(state,{account_id:'',status:'network_error',power_error:'TUN failed',tunnel:false,guard:true});
+    await w.eval('update()');
+    assert.match($('network-status').textContent,/Фильтр применён.*TUN не готов/);
+    assert.match($('vpn-mode-note').textContent,/TUN failed/);
+    assert.equal($('vpn-toggle').textContent,'Выключить VPN');
+    assert.equal($('vpn-retry').hidden,false,'startup failure hidden before login');
+    const retry=$('vpn-retry').onclick();
+    assert.equal($('vpn-retry').disabled,true);
+    await $('vpn-retry').onclick();
+    await retry;
+    assert.deepEqual(calls,[{url:'/local/vpn',body:{enabled:true,retry:true}}]);
+    assert.equal($('confirm').open,false);
+    assert.equal($('vpn-retry').hidden,true);
+    assert.match($('network-status').textContent,/Фильтр применён.*TUN готов/);
+    unavailable=true;
+    await w.eval('update()');
+    assert.doesNotMatch($('vpn-mode-note').textContent,/Фильтр применён|TUN готов/);
+    assert.equal($('vpn-toggle').disabled,true);
+  } finally {w.close()}
 }
 
 async function testCombinedAuthentication() {
@@ -474,6 +698,7 @@ async function testCombinedAuthentication() {
     Object.assign(state,{status:'network_error',power_transition:false,power_error:'DNS restore failed'});
     await w.eval('update()');
     assert.equal($('vpn-toggle').textContent,'Повторить выключение');
+    assert.equal($('vpn-retry').hidden,true);
     assert.match($('hero-description').textContent,/DNS restore failed/);
     Object.assign(state,{status:'system_blocked',power_error:'',guard:true});
     w.LineBridge={settings(){},theme(){}};
@@ -485,6 +710,27 @@ async function testCombinedAuthentication() {
     assert.equal($('status-label').textContent,'ЗАЩИТА ВКЛЮЧЕНА','API failure changed transport status');
     assert.equal($('sync-warning').hidden,false);
     assert.match($('sync-warning').textContent,/соединения остаются активны/);
+    const poolWarning=$('dns-pool-warning');
+    assert.ok(poolWarning?.hidden,'DNS pool warning should be hidden without diagnostics');
+    state.dns_pool={remaining:131069,exhausted:false,target:'private.example'};
+    await w.eval('update()');
+    assert.equal(poolWarning.hidden,false);
+    assert.match(poolWarning.textContent.replace(/\s/g,''),/131069/);
+    assert.doesNotMatch(poolWarning.textContent,/private\.example/);
+    state.dns_pool={remaining:0,exhausted:true};
+    await w.eval('update()');
+    assert.match(poolWarning.textContent,/Новые домены.*Не удаляйте/);
+    assert.equal($('sync-warning').hidden,false,'pool warning displaced sync warning');
+    Object.assign(state,{status:'disabled',vpn_enabled:false});
+    await w.eval('update()');
+    assert.equal(poolWarning.hidden,true);
+    Object.assign(state,{status:'ready',vpn_enabled:true,dns_pool:{unavailable:true}});
+    await w.eval('update()');
+    assert.equal(poolWarning.hidden,false);
+    assert.match(poolWarning.textContent,/недоступн/);
+    state.dns_pool={remaining:131070,exhausted:false};
+    await w.eval('update()');
+    assert.equal(poolWarning.hidden,true);
     assert.equal($('guard-warning').hidden,false);
     assert.match($('vpn-mode-note').textContent,/Прямой доступ.*ручного выключения/);
     Object.assign(state,{status:'degraded',partial_outage:true,sync_pending:false,vpn_issues:[{target:'<img src=x onerror=alert(1)>.example',network:'tcp',port:443,at:'2026-11-17T10:00:00Z',source:{name:'Browser'}}]});
@@ -530,10 +776,33 @@ async function testCombinedAuthentication() {
     // Even failed native enable must leave the explicit off button usable.
     Object.assign(state,{status:'network_error',power_error:'TUN failed'});
     await w.eval('update()');
+    assert.equal($('vpn-retry').hidden,true,'desktop retry must not bypass Android consent');
     assert.equal($('vpn-toggle').textContent,'Выключить VPN');
     const offAfterFailure=$('vpn-toggle').onclick();
     await tick();$('confirm').close('ok');await offAfterFailure;
     assert.equal(calls.at(-1).body.enabled,false);
     console.log('DOM integration passed: key login, device selection, pairing, one-time key and revoked-session power toggle.');
   } finally { w.close(); }
+}
+
+async function testPollingBackpressure() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window;
+  try {
+    await tick();
+    const fetch=w.fetch;
+    let release,calls=0;
+    w.fetch=async (...args)=>{
+      if(++calls===1)await new Promise(r=>{release=r});
+      return fetch(...args);
+    };
+    const pending=w.eval('update()');
+    for(let i=0;i<20;i++)w.eval('update(true)');
+    assert.equal(calls,1);
+    w.eval('update()'); w.eval('update()');
+    assert.equal(calls,1);
+    release(); await pending;
+    assert.equal(calls,2,'coalesce refreshes after a mutation');
+    await w.eval('update(true)');
+    assert.equal(calls,3);
+  } finally {w.close()}
 }

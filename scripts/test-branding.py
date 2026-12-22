@@ -14,11 +14,14 @@ assert (root/'apps/desktop/branding/set.png').read_bytes().startswith(b'\x89PNG'
 manifest=ET.parse(root/'apps/android/app/src/main/AndroidManifest.xml').getroot().find('application')
 ns='{http://schemas.android.com/apk/res/android}'
 assert manifest.get(ns+'label')=='Сеть' and manifest.get(ns+'icon')=='@mipmap/ic_set'
+service = manifest.find("service[@"+ns+"name='.LineVpnService']")
+assert service.get(ns+'label') == 'set-agent'
+assert service.get(ns+'process') == manifest.get(ns+'process')
 for p in (root/'internal/ui/client/index.html',root/'internal/ui/admin/index.html'):
  s=p.read_text();assert 'Сеть' in s and 'Линия' not in s and 'icon.png' in s
 with tempfile.TemporaryDirectory() as d:
  payload=pathlib.Path(d)/'payload';(payload/'resources/agent').mkdir(parents=True)
- (payload/'Сеть.exe').write_bytes(b'fixture');(payload/'resources/agent/linevpn-agent.exe').write_bytes(b'fixture')
+ (payload/'Сеть.exe').write_bytes(b'fixture');(payload/'resources/agent/set-agent.exe').write_bytes(b'fixture')
  out=pathlib.Path(d)/'package.wxs'
  subprocess.run(['python3',str(root/'packaging/windows/package.py'),str(payload),str(out)],check=True)
  tree=ET.parse(out);ns={'w':'http://wixtoolset.org/schemas/v4/wxs'}

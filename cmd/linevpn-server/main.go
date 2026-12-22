@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"github.com/jEUGENEdev/vpn/internal/secure"
 	"github.com/jEUGENEdev/vpn/internal/server"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -30,8 +32,14 @@ func main() {
 
 func run() error {
 	path := flag.String("config", "/etc/linevpn/server.json", "configuration path")
+	initDB := flag.Bool("init-db", false, "initialize a new installation without starting the server")
 	check := flag.Bool("check", false, "validate configuration without opening listeners")
+	restore := flag.Bool("restore", false, "restore a backup into a new, quarantined database and exit")
+	checkRecovery := flag.Bool("check-recovery", false, "verify a recovered installation offline and exit")
 	flag.Parse()
+	if flag.NArg() != 0 || (*initDB && (*check || *restore || *checkRecovery)) || (*check && (*restore || *checkRecovery)) || (*restore && *checkRecovery) {
+		return errors.New("invalid server command")
+	}
 	raw, e := os.ReadFile(*path)
 	if e != nil {
 		return e
@@ -47,21 +55,62 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	if _, err := cfg.BootstrapBaseURI(); err != nil {
+		return errors.New("invalid or expired API certificate for configured public IP")
+	}
 	if *check {
 		return nil
 	}
-	password, e := os.ReadFile(cfg.AdminPasswordFile)
+	readAdmin := os.ReadFile
+	if cfg.RequireRecovery {
+		readAdmin = readRecoverySecret
+	}
+	password, e := readAdmin(cfg.AdminPasswordFile)
 	if e != nil {
 		return e
 	}
-	st, e := store.Open(cfg.Database)
+	cfg.Transport.BlockedIPs = append(cfg.Transport.BlockedIPs, cfg.PublicIP)
+	if (*restore || *checkRecovery) && !cfg.RequireRecovery {
+		return errors.New("recovery requires a separate configuration with require_recovery enabled")
+	}
+	if *initDB {
+		if cfg.RequireRecovery {
+			return errors.New("initialization forbidden in recovery mode")
+		}
+		if _, err := secure.AdminHash(strings.TrimRight(string(password), "\r\n")); err != nil {
+			return err
+		}
+		st, err := store.Initialize(cfg.Database)
+		if err != nil {
+			return err
+		}
+		return st.Close()
+	}
+	var st *store.Store
+	if cfg.RequireRecovery {
+		id, err := recoveryIdentity(cfg)
+		if err != nil {
+			return err
+		}
+		if err := validateRecoveryAdmin(password); err != nil {
+			return err
+		}
+		if *restore {
+			return restoreBackup(cfg, *path, id)
+		}
+		st, e = store.OpenRecovered(cfg.Database, id)
+	} else {
+		st, e = store.Open(cfg.Database)
+	}
 	if e != nil {
 		return e
 	}
 	defer st.Close()
+	if *checkRecovery {
+		return st.View(func(state store.State) error { return validateTransport(cfg, state) })
+	}
 	publicIP := netip.MustParseAddr(cfg.PublicIP).Unmap()
 	transport.InstallDialer(&transport.Dialer{PublicOnly: true, Deny: []netip.Prefix{netip.PrefixFrom(publicIP, publicIP.BitLen())}})
-	cfg.Transport.BlockedIPs = append(cfg.Transport.BlockedIPs, cfg.PublicIP)
 	var runtime transport.Runtime
 	defer runtime.Close()
 	apply := func(state store.State) error {
@@ -71,16 +120,8 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	s.ValidateApply = func(state store.State) error {
-		if err := transport.ValidateConfig(transport.ServerConfig(state, cfg.Transport, time.Now())); err != nil {
-			log.Printf("VPN configuration validation failed (%T)", err)
-			return server.ErrInvalidConfiguration
-		}
-		return nil
-	}
-	if e = st.View(apply); e != nil {
-		return e
-	}
+	s.ValidateApply = func(state store.State) error { return validateTransport(cfg, state) }
+	s.TransportReady = runtime.Ready
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 
@@ -109,20 +150,10 @@ func run() error {
 	go func() {
 		serveErrors <- h.ServeTLS(publicListener, "", "")
 	}()
-	go func() {
-		tick := time.NewTicker(time.Minute)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				if e := s.Expire(time.Now()); e != nil {
-					log.Printf("expired-device cleanup failed: %v", e)
-				}
-			}
-		}
-	}()
+	var maintenance sync.WaitGroup
+	maintenance.Go(func() { s.RunMaintenance(ctx) })
+	stopBackups := watchBackups(st, cfg, *path)
+	defer stopBackups()
 	log.Print("LineVPN server started")
 	select {
 	case e = <-serveErrors:
@@ -134,6 +165,7 @@ func run() error {
 	defer stopCancel()
 	h.Shutdown(stop)
 	admin.Shutdown(stop)
+	maintenance.Wait()
 	if e == http.ErrServerClosed {
 		return nil
 	}

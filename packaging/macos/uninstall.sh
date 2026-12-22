@@ -6,7 +6,7 @@ vpn_base='/Library/Application Support/LineVPN'
 vpn_tools="$(cd "$(dirname "$0")" && pwd)"
 # The unified installer supplies its own recovery binary. Standalone removal
 # uses the installed one. Neither path executes an older installed uninstaller.
-vpn_recovery="${1:-$vpn_base/linevpn-agent}"
+vpn_recovery="${1:-$vpn_base/set-agent}"
 [[ -x "$vpn_recovery" ]] || { echo 'Откройте свежий установщик «Сеть» и выберите «Удалить».' >&2; exit 1; }
 # Never report successful removal while a foreign/unknown bundle remains at
 # the installation path. Validate before stopping anything or deleting state.

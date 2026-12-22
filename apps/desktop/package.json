@@ -1,6 +1,6 @@
 {
   "name": "linevpn-desktop",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "description": "Сеть — VPN с разрешениями для приложений и адресов",
   "author": "jEUGENEdev",
@@ -10,12 +10,15 @@
     "dist": "node package.cjs"
   },
   "devDependencies": {
-    "electron": "45.4.1",
+    "electron": "45.7.0",
     "electron-builder": "26.18.0"
   },
   "overrides": {
-    "minimatch@^9.0.0": "11.0.9",
-    "minimatch@^10.0.0": "11.0.9"
+    "semver@~7.7.3": "7.8.6",
+    "@electron/asar@3": "4.3.4",
+    "@electron/universal@2": "3.0.6",
+    "minimatch@^10.0.0": "11.0.13",
+    "tar@7": "8.1.8"
   },
   "build": {
     "appId": "dev.linevpn.desktop",
@@ -39,7 +42,12 @@
     "extraResources": [
       {
         "from": "assets",
-        "to": "agent"
+        "to": "agent",
+        "filter": [
+          "set-agent.exe",
+          "THIRD_PARTY_NOTICES.txt",
+          "Uninstall-LineVPN.command"
+        ]
       }
     ],
     "mac": {

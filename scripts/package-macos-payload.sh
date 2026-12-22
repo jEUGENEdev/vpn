@@ -33,7 +33,8 @@ esac
 rm -rf build/macos-root build/macos-scripts build/macos-image apps/desktop/assets apps/desktop/dist
 mkdir -p build/macos-root/Library/LaunchDaemons 'build/macos-root/Library/Application Support/LineVPN' build/macos-scripts apps/desktop/assets
 python3 scripts/collect-licenses.py apps/desktop/assets/THIRD_PARTY_NOTICES.txt
-GOOS=darwin GOARCH="$vpn_arch" CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ldflags='-s -w' -o 'build/macos-root/Library/Application Support/LineVPN/linevpn-agent' ./cmd/linevpn-agent
+vpn_agent='build/macos-root/Library/Application Support/LineVPN/set-agent'
+GOOS=darwin GOARCH="$vpn_arch" CGO_ENABLED=0 go build -tags with_gvisor -trimpath -ldflags='-s -w' -o "$vpn_agent" ./cmd/linevpn-agent
 cp packaging/macos/dev.linevpn.agent.plist build/macos-root/Library/LaunchDaemons/
 cp packaging/macos/preinstall packaging/macos/postinstall packaging/macos/stop-service.sh packaging/macos/service-account.sh build/macos-scripts/
 printf '%s\n' "$vpn_version" > build/macos-scripts/version
@@ -41,8 +42,8 @@ cp packaging/macos/service-wrapper.sh packaging/macos/uninstall.sh packaging/mac
 cp packaging/macos/Uninstall-LineVPN.command apps/desktop/assets/
 chmod 755 apps/desktop/assets/Uninstall-LineVPN.command
 chmod 755 build/macos-scripts/preinstall build/macos-scripts/postinstall build/macos-scripts/stop-service.sh 'build/macos-root/Library/Application Support/LineVPN/'*
-codesign "${vpn_sign_args[@]}" 'build/macos-root/Library/Application Support/LineVPN/linevpn-agent'
-codesign --verify --strict 'build/macos-root/Library/Application Support/LineVPN/linevpn-agent'
+codesign "${vpn_sign_args[@]}" "$vpn_agent"
+codesign --verify --strict "$vpn_agent"
 # Sign/notarize the app first. The full PKG is kept outside its payload so that
 # installing the service cannot leave an older UI (or recursively embed itself).
 (
@@ -79,4 +80,4 @@ if [[ "$LINEVPN_MACOS_SIGNING" == release ]]; then
   xcrun stapler staple "$vpn_pkg"
   xcrun stapler validate "$vpn_pkg"
 fi
-cp 'build/macos-root/Library/Application Support/LineVPN/linevpn-agent' "build/macos-payloads/recovery-$vpn_electron_arch"
+cp "$vpn_agent" "build/macos-payloads/recovery-$vpn_electron_arch"

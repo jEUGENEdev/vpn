@@ -9,21 +9,39 @@ import android.webkit.*
 import android.view.*
 import android.graphics.Color
 import android.widget.*
-import mobile.Mobile
 import org.json.JSONObject
 
+// Main looper only. The local URL contains a capability. Never send it in an
+// Intent, save it in instance state or ask Go for it during Activity callbacks.
+internal object ControlUI {
+    private var url = ""
+    private val listeners = mutableSetOf<(String) -> Unit>()
+
+    fun publish(value: String) {
+        if (url == value) return
+        url = value
+        listeners.toList().forEach { it(value) }
+    }
+
+    fun subscribe(listener: (String) -> Unit) {
+        listeners.add(listener)
+        listener(url)
+    }
+
+    fun unsubscribe(listener: (String) -> Unit) {
+        listeners.remove(listener)
+    }
+}
+
 class MainActivity : Activity() {
-    private val handler = Handler(Looper.getMainLooper())
     private var web: WebView? = null
     private var loaded = ""
     private var contentRoot: FrameLayout? = null
     private var permissionInFlight = false
     private var permissionRequestID: String? = null
     private val permissionHelp = "Подключение VPN не подтверждено. Если у другого приложения включена «Постоянная VPN», отключите её и «Блокировать соединения без VPN» именно у него в настройках Android. Затем повторите подключение «Сети». Удалять профиль не нужно."
-    private val poll = object : Runnable { override fun run() {
-        refreshControlUI()
-        handler.postDelayed(this, 1500)
-    }}
+    private val onControlChanged: (String) -> Unit = ::refreshControlUI
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
@@ -35,8 +53,8 @@ class MainActivity : Activity() {
         permissionInFlight = state?.getBoolean("vpnPermissionPending") ?: false
         permissionRequestID = state?.getString("vpnPermissionRequest")
         showLauncher()
-        handler.post(poll)
-        if (!permissionInFlight) prepareVPN()
+        // Activity creation/recreation must not take over a different VPN.
+        // Only the launcher button and an explicit WebView ON request prepare it.
     }
     private fun showLauncher(message: String = "Android поддерживает один активный VPN в пользовательском профиле. Для переключения на «Сеть» подтвердите подключение. При сбое защищённые соединения не переходят напрямую; защита при остановке процесса зависит от системной блокировки без VPN.") {
         loaded = ""
@@ -53,8 +71,8 @@ class MainActivity : Activity() {
         })
         systemTheme(false)
     }
-    private fun refreshControlUI() {
-        val url = Mobile.url()
+    private fun refreshControlUI(url: String) {
+        if (isFinishing || isDestroyed) return
         if (url.isNotEmpty() && loaded != url) showWeb(url)
         else if (url.isEmpty() && loaded.isNotEmpty()) {
             // onRevoke stops the local HTTP server. Keeping its old WebView
@@ -62,7 +80,14 @@ class MainActivity : Activity() {
             showLauncher("Служба «Сети» остановлена. Возможно, Android переключился на другой VPN. Нажмите «Открыть VPN», чтобы снова подтвердить подключение. Удалять профиль не нужно.")
         }
     }
-    override fun onResume() { super.onResume(); refreshControlUI() }
+    override fun onStart() {
+        super.onStart()
+        ControlUI.subscribe(onControlChanged)
+    }
+    override fun onStop() {
+        ControlUI.unsubscribe(onControlChanged)
+        super.onStop()
+    }
     override fun onSaveInstanceState(state: Bundle) {
         state.putBoolean("vpnPermissionPending", permissionInFlight)
         state.putString("vpnPermissionRequest", permissionRequestID)
@@ -126,7 +151,7 @@ class MainActivity : Activity() {
         if (requestID != null) {
             permissionResult(requestID, granted, if (granted) "" else permissionHelp)
         } else if (granted) {
-            try { startForegroundService(Intent(this, LineVpnService::class.java)) }
+            try { startForegroundService(Intent(this, LineVpnService::class.java).setAction(LineVpnService.ACTION_CONSENT)) }
             catch (_: Exception) { showLauncher("Не удалось запустить службу VPN. Повторите запуск из этого окна.") }
         } else {
             showLauncher(permissionHelp)
@@ -140,9 +165,12 @@ class MainActivity : Activity() {
         }
     }
     private fun showWeb(url: String) {
+        // A stopped Activity may have missed both shutdown and restart.
+        // Never reuse its old JavaScript bridge for a different session.
+        disposeWeb()
         loaded = url
         val origin = android.net.Uri.parse(url).let { "${it.scheme}://${it.host}:${it.port}/" }
-        val w = web ?: WebView(this).also { web = it }
+        val w = WebView(this).also { web = it }
         w.settings.javaScriptEnabled = true
         w.settings.domStorageEnabled = true
         w.settings.allowFileAccess = false
@@ -152,13 +180,12 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = !request.url.toString().startsWith(origin)
         }
         w.addJavascriptInterface(object {
-            @JavascriptInterface fun theme(dark: Boolean) { runOnUiThread { systemTheme(dark) } }
+            @JavascriptInterface fun theme(dark: Boolean) { runOnUiThread { if (web === w) systemTheme(dark) } }
             @JavascriptInterface fun applicationChoices(): String = try {
                 ApplicationResolver(this@MainActivity).choices().toString()
             } catch (_: Exception) { "[]" }
-            @JavascriptInterface fun settings() { runOnUiThread { startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) } }
-            @JavascriptInterface fun prepareVPN(requestID: String) { runOnUiThread { this@MainActivity.prepareVPN(requestID) } }
-            @JavascriptInterface fun notify(raw: String) { try { val e = JSONObject(raw); NativeNotifications.show(this@MainActivity, e.getString("kind"), e.getString("title"), e.getString("message")) } catch (_: Exception) { } }
+            @JavascriptInterface fun settings() { runOnUiThread { if (web === w) startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) } }
+            @JavascriptInterface fun prepareVPN(requestID: String) { runOnUiThread { if (web === w) this@MainActivity.prepareVPN(requestID) } }
         }, "LineBridge")
         pageContent(w)
         w.loadUrl(url)
@@ -171,5 +198,10 @@ class MainActivity : Activity() {
         }
         web = null
     }
-    override fun onDestroy() { handler.removeCallbacks(poll); disposeWeb(); super.onDestroy() }
+    override fun onDestroy() {
+        ControlUI.unsubscribe(onControlChanged)
+        loaded = ""
+        disposeWeb()
+        super.onDestroy()
+    }
 }

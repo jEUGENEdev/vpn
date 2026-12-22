@@ -26,7 +26,7 @@ type authFixture struct {
 func newAuthFixture(t *testing.T) *authFixture {
 	t.Helper()
 	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "state.db"))
+	st, err := store.Initialize(filepath.Join(dir, "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func (f *authFixture) call(path, token string, input any, want int) map[string]a
 	w := httptest.NewRecorder()
 	testServerHandler(f.s).ServeHTTP(w, r)
 	if w.Code != want {
-		f.t.Fatalf("%s: got %d want %d: %s", path, w.Code, want, w.Body.String())
+		f.t.Fatalf("%s: got %d want %d", path, w.Code, want)
 	}
 	var out map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
@@ -258,4 +258,45 @@ func TestOldSessionCannotRotateKeyAfterDeviceReauthentication(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestMissingDatabaseIsTemporaryAndDoesNotUndoRevocations(t *testing.T) {
+	f := newAuthFixture(t)
+	id, _, cred := f.account()
+	revoked := f.call("/api/login", "", cred, 200)["token"].(string)
+	cred["access_key"] = f.call("/api/admin/access-key", "admin", map[string]any{"id": id, "confirm": true}, 200)["access_key"]
+	active := f.call("/api/login", "", cred, 200)["token"].(string)
+	f.call("/api/sync", revoked, nil, 401)
+	f.call("/api/sync", active, nil, 200)
+	path := f.s.Store.DB.Path()
+	if err := os.Rename(path, path+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	f.call("/api/sync", active, nil, 503)
+	if err := f.s.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.Open(path); err == nil {
+		st.Close()
+		t.Fatal("silently replaced missing database")
+	}
+	if err := os.Rename(path+".offline", path); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	f.s.Store = st
+	f.call("/api/sync", active, nil, 200)
+	f.call("/api/sync", revoked, nil, 401)
+	if err := st.View(func(v store.State) error {
+		if f.key != v.BootstrapKey {
+			t.Fatal("changed installation identity")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

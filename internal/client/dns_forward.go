@@ -3,19 +3,25 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
-	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/model"
-	"github.com/jEUGENEdev/vpn/internal/policy"
+	"github.com/jEUGENEdev/vpn/internal/transport"
 	"github.com/miekg/dns"
 )
 
 // Full mode forwards all record types (including HTTPS/ECH, TXT and SRV)
 // through the same protected transport as application traffic. The virtual
-// resolver and private router addresses use a public resolver at the VPN exit.
+// resolver and private router addresses use DNS at the VPN exit.
 // Never ask the OS resolver or retry on the direct dialer.
 func (c *Client) answerDNS(ctx context.Context, payload []byte, destination netip.Addr, tcp bool) ([]byte, error) {
+	// Port 53 is intercepted before the normal TUN destination check.
+	if IsFake(destination) {
+		if _, err := c.target(destination); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.RLock()
 	full := !c.config.Disabled && c.config.TrafficMode == TrafficAll
 	epoch := c.routeEpoch
@@ -37,37 +43,29 @@ func (c *Client) answerDNS(ctx context.Context, payload []byte, destination neti
 	if question.Response || question.Opcode != dns.OpcodeQuery || len(question.Question) != 1 {
 		return nil, errors.New("invalid DNS query")
 	}
-	if !policy.Public(destination) {
-		destination = netip.MustParseAddr("1.1.1.1")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	conn, err := c.dialAtEpoch(ctx, "tcp", destination.String(), 53, model.ApplicationInfo{}, &epoch)
+	answer, err := transport.ForwardDNS(ctx, &question, destination, func(ctx context.Context, network string, endpoint netip.AddrPort) (net.Conn, error) {
+		return c.dialAtEpoch(ctx, network, endpoint.Addr().String(), endpoint.Port(), model.ApplicationInfo{}, &epoch)
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	// TCP framing also works with Xray's stream connection, which need not
-	// implement every deadline operation of a native TCPConn.
-	wire := &dns.Conn{Conn: conn}
-	if err = wire.WriteMsg(&question); err != nil {
-		return nil, err
-	}
-	answer, err := wire.ReadMsg()
-	if err != nil {
-		return nil, err
-	}
-	if !answer.Response || answer.Id != question.Id || answer.Opcode != question.Opcode || len(answer.Question) != 1 || answer.Question[0] != question.Question[0] {
-		return nil, errors.New("mismatched DNS response")
-	}
-	c.mu.RLock()
-	current := !c.closed && c.routeEpoch == epoch
-	c.mu.RUnlock()
-	if !current {
+	if !c.currentRoute(epoch) {
 		return nil, errors.New("policy changed during DNS query")
 	}
+	raw, err := c.packDNSAnswer(payload, &question, answer, tcp)
+	if !c.currentRoute(epoch) {
+		return nil, errors.New("policy changed during DNS query")
+	}
+	return raw, err
+}
+
+func (c *Client) currentRoute(epoch uint64) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.closed && c.routeEpoch == epoch
+}
+
+func (c *Client) packDNSAnswer(payload []byte, question, answer *dns.Msg, tcp bool) ([]byte, error) {
 	// Keep a domain behind A/AAAA destinations in full mode too. Sending a raw
 	// AAAA address pins the exit to IPv6 even when that host is also available
 	// over IPv4. Fake-IP lets the VPN exit resolve the domain and choose a usable

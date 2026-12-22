@@ -1,9 +1,11 @@
-import importlib.util
 import copy
+import importlib.util
+import json
 import grp
 import os
 from pathlib import Path
 import pwd
+import secrets
 import shutil
 import stat
 import subprocess
@@ -54,78 +56,272 @@ class DeploymentSettingsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             deploy.settings(dict(self.env, VPN_ADMIN_PASSWORD='я' * 40))
 
-    def test_verification_authenticates_tls_and_checks_public_admin_authorization(self):
-        response = mock.MagicMock()
-        response.__enter__.return_value = response
-        response.status = 200
-        response.read.return_value = b'{"status":"ok"}'
-        page = mock.MagicMock()
-        page.__enter__.return_value = page
-        page.status = 200
-        page.headers = {'Content-Type': 'text/html; charset=utf-8'}
-        page.read.return_value = b'<form id="login-form"></form>'
-        denied = deploy.urllib.error.HTTPError('https://fixture',401,'unauthorized',{},None)
-        with mock.patch.object(deploy.ssl,'create_default_context') as context, \
-             mock.patch.object(deploy.urllib.request,'build_opener') as opener, \
-             mock.patch.object(deploy.socket,'create_connection') as tcp:
-            opener.return_value.open.side_effect = [response, page] + [denied] * 7
-            deploy.verify('2606:4700:4700::1111','trusted.pem')
-            self.assertEqual(context.call_args_list[0],mock.call(cafile='trusted.pem'))
-            tcp.assert_called_once_with(('2606:4700:4700::1111',443),timeout=20)
-            context.return_value.wrap_socket.assert_called_once()
-            self.assertEqual(context.return_value.minimum_version, deploy.ssl.TLSVersion.TLSv1_3)
-            for call in opener.return_value.open.call_args_list[2:]:
-                request = call.args[0]
-                self.assertTrue(request.full_url.startswith('https://[2606:4700:4700::1111]:8443/api/admin/'))
+    def test_preflight_does_not_probe_the_previous_release(self):
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, 'argv', [str(SCRIPT)]), \
+             mock.patch.object(deploy, 'verify') as verify, mock.patch('builtins.print'):
+            self.assertEqual(deploy.main(), 0)
+            verify.assert_not_called()
+
+    def test_healthy_api_and_tls_cannot_substitute_for_readiness(self):
+        def respond(request, timeout):
+            if isinstance(request, deploy.urllib.request.Request):
+                request = request.full_url
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.status = 200
+            response.headers = {'Content-Type': 'application/json'}
+            if request.endswith('/healthz'):
+                response.read.return_value = b'{"status":"ok"}'
+            elif request.endswith('/readyz'):
+                if status >= 400:
+                    raise deploy.urllib.error.HTTPError(request, status, 'failed', {}, None)
+                response.status = status
+                response.read.return_value = body
+            else:
+                response.headers = {'Content-Type': 'text/html'}
+                response.read.return_value = b'<form id="login-form"></form>'
+            return response
+
+        with mock.patch.object(deploy.ssl, 'create_default_context'), \
+             mock.patch.object(deploy.urllib.request, 'build_opener') as opener, \
+             mock.patch.object(deploy.socket, 'create_connection'), mock.patch('time.sleep') as sleep:
+            opener.return_value.open.side_effect = respond
+            for status, body in [(503, b''), (404, b''), (202, b'{"ok":true}'),
+                                 (200, b'{"status":"ok"}'), (200, b'{"ok":false}'),
+                                 (200, b'{"ok":1}'), (200, b'<html>admin</html>')]:
+                with self.subTest(status=status, body=body), self.assertRaisesRegex(RuntimeError, 'readiness'):
+                    deploy.verify('8.8.8.8', 'trusted.pem', public_admin=False)
+                if status == 503:
+                    self.assertGreater(sleep.call_count, 0)
+                    self.assertLessEqual(sleep.call_count, 15)
+                else:
+                    sleep.assert_not_called()
+                sleep.reset_mock()
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
+    def test_refuse_incomplete_existing_installation(self):
+        import yaml
+        play = yaml.safe_load((SCRIPT.parent.parent / 'deploy/ansible/deploy.yml').read_text())[0]
+        task = next(t for t in play['pre_tasks'] if t['name'].startswith('Distinguish a fresh'))
+        script = task['ansible.builtin.command']['argv'][2]
+        initialize = next(t for t in play['tasks'] if '-init-db' in str(t))
+        self.assertEqual(initialize['when'], 'vpn_bootstrap.changed')
+        self.assertEqual(initialize['become_user'], 'linevpn')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, data, unit = root / 'etc', root / 'state', root / 'service'
+            db = data / 'server.db'
+
+            def allowed(ip="8.8.8.8"):
+                result = subprocess.run([sys.executable, '-c', script, config, data, unit, ip],
+                                        capture_output=True)
+                return result.returncode == 0
+
+            self.assertTrue(allowed())
+            unit.touch()
+            self.assertFalse(allowed())
+            unit.unlink()
+            config.mkdir()
+            (config / 'api-key.pem').touch()
+            self.assertFalse(allowed())
+            (config / 'server.json').write_text(json.dumps({'database': str(db), 'public_ip': '8.8.8.8'}))
+            self.assertFalse(allowed())
+            self.assertFalse(data.exists())
+            data.mkdir()
+            db.touch()
+            self.assertFalse(allowed())
+            db.write_bytes(b'fixture')
+            self.assertTrue(allowed())
+            self.assertFalse(allowed("2606:4700:4700::1111"))
+            self.assertFalse(allowed("1.1.1.1"))
+            identity = config / 'bootstrap.txt'
+            identity.write_text('linevpn://1.1.1.1:8443?pin=test')
+            self.assertFalse(allowed())
+            identity.write_text('linevpn://8.8.8.8:8443?pin=test')
+            self.assertTrue(allowed())
+            db.chmod(0o400)
+            self.assertFalse(allowed())
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
+    def test_public_admin_requires_explicit_deployment_choice(self):
+        import yaml
+        play = yaml.safe_load((SCRIPT.parent.parent / 'deploy/ansible/deploy.yml').read_text())[0]
+        task = next(t for t in play['tasks'] if t.get('register') == 'vpn_admin_visibility')
+        task.pop('notify')
+        # Render the actual command locally, replacing only the binary with an argument recorder.
+        argv = task['ansible.builtin.command']['argv']
+        argv[:1] = [sys.executable, '-c', 'import sys; print(sys.argv[-1])']
+        tasks = []
+        for choice in (None, '', False, 'false', True, 'true'):
+            step = copy.deepcopy(task)
+            if choice is not None:
+                step['vars'] = {'vpn_public_admin': choice}
+            expected = ('vpn_admin_visibility is skipped' if choice in (None, '') else
+                        f"vpn_admin_visibility.stdout == '-public-admin={str(choice).lower()}'")
+            tasks.extend([step, {'ansible.builtin.assert': {'that': expected}}])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'visibility.yml'
+            path.write_text(yaml.safe_dump([{'hosts': 'localhost', 'connection': 'local',
+                'gather_facts': False, 'vars': {'ansible_python_interpreter': sys.executable},
+                'tasks': tasks}]))
+            result = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(path)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_public_admin_input(self):
+        for value in ('', 'true', 'false'):
+            deploy.settings(dict(self.env, VPN_PUBLIC_ADMIN=value))
+        for value in ('yes', '1', 'FALSE', ' true ', 'invalid'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                deploy.settings(dict(self.env, VPN_PUBLIC_ADMIN=value))
+
+    def test_verification_matches_configured_admin_visibility(self):
+        host = '2606:4700:4700::1111'
+        base = 'https://[' + host + ']:8443'
+        protected = [('GET', '/panel.html'), ('GET', '/api/admin/accounts'),
+                     ('GET', '/api/admin/bootstrap'), ('POST', '/api/admin/bootstrap/rotate'),
+                     ('POST', '/api/admin/account'), ('POST', '/api/admin/access-key'),
+                     ('POST', '/api/admin/revoke'), ('POST', '/api/admin/logout')]
+        assets = {'/': 'text/html', '/style.css': 'text/css',
+                  '/app.js': 'text/javascript', '/icon.png': 'image/png'}
+        for enabled in (False, True):
+            seen = set()
+            expected = {('GET', '/healthz'): 200, ('GET', '/readyz'): 200, ('GET', '/api/sync'): 401}
+            expected.update({('GET', path): 200 if enabled else 404 for path in assets})
+            expected.update({route: 401 if enabled else 404 for route in protected})
+            if not enabled:
+                expected['POST', '/api/admin/login'] = 404
+
+            def respond(request, timeout):
+                self.assertEqual(timeout, 5 if request.full_url.endswith('/readyz') else 20)
+                self.assertTrue(request.full_url.startswith(base + '/'))
                 self.assertIsNone(request.get_header('Authorization'))
-            for status in (200, 403, 404, 500):
-                for endpoint in range(7):
-                    with self.subTest(status=status, endpoint=endpoint):
-                        unexpected = response if status == 200 else deploy.urllib.error.HTTPError('https://fixture',status,'failed',{},None)
-                        opener.return_value.open.side_effect = [response, page] + [denied] * endpoint + [unexpected]
+                route = request.get_method(), request.full_url[len(base):]
+                seen.add(route)
+                code = statuses[route]
+                if code != 200:
+                    raise deploy.urllib.error.HTTPError(request.full_url, code, 'fixture', {}, None)
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.status = code
+                response.headers = {'Content-Type': assets.get(route[1], 'application/json') + '; charset=utf-8'}
+                response.read.return_value = page if route[1] == '/' else b'{"status":"ok"}'
+                if route[1] == '/readyz':
+                    response.read.return_value = b'{"ok":true}'
+                return response
+
+            with mock.patch.object(deploy.ssl, 'create_default_context') as context, \
+                 mock.patch.object(deploy.urllib.request, 'build_opener') as opener, \
+                 mock.patch.object(deploy.socket, 'create_connection') as tcp:
+                statuses = expected.copy()
+                page = b'<form id="login-form"></form>'
+                opener.return_value.open.side_effect = respond
+                deploy.verify(host, 'trusted.pem', public_admin=enabled)
+                self.assertEqual(seen, set(expected))
+                self.assertEqual(context.call_args_list[0], mock.call(cafile='trusted.pem'))
+                self.assertEqual(context.return_value.minimum_version, deploy.ssl.TLSVersion.TLSv1_3)
+                self.assertTrue(any(isinstance(h, deploy.NoRedirect) for h in opener.call_args.args))
+                tcp.assert_called_once_with((host, 443), timeout=20)
+                context.return_value.wrap_socket.assert_called_once()
+                for route, want in expected.items():
+                    for status in (200, 401, 403, 404, 500):
+                        if status == want:
+                            continue
+                        with self.subTest(enabled=enabled, route=route, status=status):
+                            statuses[route] = status
+                            with self.assertRaises(RuntimeError):
+                                deploy.verify(host, 'trusted.pem', public_admin=enabled)
+                            statuses[route] = want
+                if enabled:
+                    for page in (b'wrong application', b'{"status":"ok"}',
+                                 b'<form id="login-form"></form><section id="accounts">'):
                         with self.assertRaises(RuntimeError):
-                            deploy.verify('8.8.8.8','trusted.pem')
-            for content in (b'wrong application', b'{"status":"ok"}'):
-                page.read.return_value = content
-                opener.return_value.open.side_effect = [response, page]
-                with self.assertRaises(RuntimeError):
-                    deploy.verify('8.8.8.8','trusted.pem')
+                            deploy.verify(host, 'trusted.pem', public_admin=True)
 
     @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
     def test_admin_hash_survives_redeploy(self):
         import yaml
         root = SCRIPT.parent.parent
-        play = yaml.safe_load((root / 'deploy/ansible/deploy.yml').read_text())[0]
-        task = copy.deepcopy(next(t for t in play['tasks'] if t['name'] ==
-                                 'Install configured admin password hash'))
-        task.pop('notify')
         with tempfile.TemporaryDirectory() as tmp:
             password_file = Path(tmp) / 'admin-password'
-            task['ansible.builtin.copy'].update(dest=str(password_file),
-                owner=pwd.getpwuid(os.getuid()).pw_name,
-                group=grp.getgrgid(os.getgid()).gr_name)
+            marker = Path(tmp) / 'restarts'
+            keygen = os.environ.get('LINEVPN_TEST_KEYGEN')
+            if not keygen:
+                keygen = str(Path(tmp) / 'linevpn-keygen')
+                subprocess.run(['go', 'build', '-o', keygen, './cmd/linevpn-keygen'],
+                               cwd=root, check=True)
+
+            play = yaml.safe_load((root / 'deploy/ansible/deploy.yml').read_text())[0]
+            names = ['Ensure administrator password hash', 'Make configuration files read-only for service']
+            tasks = [t for t in play['tasks'] if t['name'] in names]
+            self.assertEqual([t['name'] for t in tasks], names)
+            ensure, permissions = tasks
+            self.assertTrue(ensure['no_log'])
+            cmd = ensure['ansible.builtin.command']
+            self.assertEqual(cmd['argv'], ['/usr/local/bin/linevpn-keygen', '-ensure-admin-password',
+                                           '/etc/linevpn/admin-password'])
+            cmd['argv'][0], cmd['argv'][2] = keygen, str(password_file)
+            self.assertIn('admin-password', permissions['loop'])
+            permissions['loop'] = ['admin-password']
+            attrs = permissions['ansible.builtin.file']
+            self.assertEqual((attrs['owner'], attrs['group']), ('root', 'linevpn'))
+            attrs.update(path=str(Path(tmp) / '{{ item }}'), owner=pwd.getpwuid(os.getuid()).pw_name,
+                         group=grp.getgrgid(os.getgid()).gr_name)
+            # Exercise the actual notification, substituting a counter for systemd.
+            handler = next(h for h in play['handlers'] if h['name'] == 'Restart LineVPN')
+            self.assertEqual(handler.pop('ansible.builtin.systemd')['state'], 'restarted')
+            handler['ansible.builtin.command'] = {
+                'argv': [sys.executable, '-c', 'import sys; open(sys.argv[1], "a").write("1")', str(marker)]}
             local_play = [{'hosts': 'localhost', 'gather_facts': False, 'connection': 'local',
-                           'vars': {'vpn_admin_password': 'synthetic test password', 'vpn_admin_hash':{'stdout':'bcrypt-hash-from-keygen'},
-                                    'ansible_python_interpreter': sys.executable}, 'tasks': [task]}]
+                           'vars': {'vpn_admin_password': "{{ lookup('ansible.builtin.env', 'VPN_ADMIN_PASSWORD') }}",
+                                    'ansible_python_interpreter': sys.executable},
+                           'tasks': tasks, 'handlers': [handler]}]
             playbook = Path(tmp) / 'test.yml'
             playbook.write_text(yaml.safe_dump(local_play))
             command = ['ansible-playbook', '-i', 'localhost,', str(playbook)]
-            def run_playbook():
-                result = subprocess.run(command, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            run_playbook()
-            generated = password_file.read_text()
-            self.assertEqual(generated, 'bcrypt-hash-from-keygen')
-            self.assertEqual(stat.S_IMODE(password_file.stat().st_mode), 0o640)
-            local_play[0]['vars']['vpn_admin_password']=''
-            playbook.write_text(yaml.safe_dump(local_play))
-            run_playbook()
-            self.assertEqual(password_file.read_text(), generated)
-            local_play[0]['vars']['vpn_admin_password'] = 'Explicit admin test password'
-            local_play[0]['vars']['vpn_admin_hash']['stdout'] = 'new-bcrypt-hash'
-            playbook.write_text(yaml.safe_dump(local_play))
-            run_playbook()
-            self.assertEqual(password_file.read_text(), 'new-bcrypt-hash')
+
+            def run_playbook(password, restarts, success=True):
+                marker.write_text('')
+                result = subprocess.run(command, env=dict(os.environ, VPN_ADMIN_PASSWORD=password),
+                                        capture_output=True, text=True, timeout=180)
+                output = result.stdout + result.stderr
+                self.assertFalse(password and password in output, 'password in playbook output')
+                self.assertFalse('$2' in output, 'hash in playbook output')
+                self.assertEqual(result.returncode == 0, success, f'Ansible exited with {result.returncode}')
+                self.assertEqual(marker.read_text(), '1' * restarts)
+
+            def snapshot():
+                info = password_file.stat()
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o640)
+                self.assertEqual((info.st_uid, info.st_gid), (os.getuid(), os.getgid()))
+                data = password_file.read_bytes()
+                self.assertTrue(len(data) == 60 and data.startswith(b'$2'), 'expected bcrypt')
+                return data, info.st_ino, info.st_mtime_ns
+
+            run_playbook('', 0, success=False)
+            self.assertFalse(password_file.exists())
+            password = secrets.token_urlsafe(24)
+            run_playbook(password, 1)
+            first = snapshot()
+            run_playbook(password, 0)
+            self.assertTrue(snapshot() == first, 'identical password rewrote the file')
+            run_playbook('', 0)
+            self.assertTrue(snapshot() == first, 'omitted password rewrote the file')
+            password_file.chmod(0o660)
+            run_playbook(password, 0)
+            self.assertTrue(snapshot() == first, 'permission repair rewrote the file')
+            run_playbook(secrets.token_urlsafe(24), 1)
+            rotated = snapshot()
+            self.assertTrue(rotated[0] != first[0], 'password change was ignored')
+            run_playbook('$2b$broken' + password, 0, success=False)
+            self.assertTrue(snapshot() == rotated, 'invalid input overwrote the credential')
+
+            password_file.write_text(password + '\n')
+            run_playbook('', 1)
+            migrated = snapshot()
+            run_playbook(password, 0)
+            self.assertTrue(snapshot() == migrated, 'legacy password failed to migrate')
 
 
 if __name__ == '__main__':

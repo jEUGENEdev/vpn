@@ -46,6 +46,7 @@ func (b *Bridge) Operator(token string, prompt func(context.Context, string) (bo
 			fail(w, 409, "Дождитесь открытого подтверждения")
 			return
 		}
+		t.Reviewing = true
 		summary, digest := t.Summary, t.Digest
 		b.mu.Unlock()
 		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)

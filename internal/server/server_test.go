@@ -14,7 +14,7 @@ import (
 )
 
 func TestAccountLifecycle(t *testing.T) {
-	st, e := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	st, e := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -101,7 +101,7 @@ func TestAccountLifecycle(t *testing.T) {
 	_ = http.MethodPost
 }
 func TestAccountIsolation(t *testing.T) {
-	st, _ := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	st, _ := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 	defer st.Close()
 	s, _ := New(st, Config{}, "admin-password-very-long", nil)
 	st.Update(func(v *store.State) error {
@@ -135,7 +135,7 @@ func TestAccountIsolation(t *testing.T) {
 }
 
 func TestExpiryOnlyReconfiguresOnce(t *testing.T) {
-	st, e := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	st, e := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 	if e != nil {
 		t.Fatal(e)
 	}

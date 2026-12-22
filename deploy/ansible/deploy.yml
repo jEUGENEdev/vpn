@@ -15,6 +15,53 @@
           - vpn_public_ip | length > 0
         fail_msg: Use a supported Linux amd64 host, a public IP and an optional 16-72 byte admin password.
       no_log: true
+    - name: Validate optional public HTTPS administration setting
+      ansible.builtin.assert:
+        that: vpn_public_admin is boolean or vpn_public_admin | default('') in ['', 'true', 'false']
+        fail_msg: Set vpn_public_admin to true or false, or omit it to keep the current setting.
+    - name: Distinguish a fresh installation from missing server state
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import ipaddress, json, stat, sys
+            from urllib.parse import urlsplit
+            from pathlib import Path
+            config_dir, data_dir, unit = map(Path, sys.argv[1:4])
+            def present(path):
+                try:
+                    path.lstat()
+                    return True
+                except FileNotFoundError:
+                    return False
+            expected = ipaddress.ip_address(sys.argv[4])
+            config = config_dir / "server.json"
+            if present(config):
+                if not stat.S_ISREG(config.lstat().st_mode):
+                    sys.exit("Invalid server configuration")
+                with config.open() as f:
+                    settings = json.load(f)
+                if ipaddress.ip_address(settings["public_ip"]) != expected:
+                    sys.exit("Public IP changed. Follow the offline IP migration procedure before deploying.")
+                identity = config_dir / "bootstrap.txt"
+                if present(identity):
+                    uri = urlsplit(identity.read_text().strip())
+                    if uri.scheme != "linevpn" or uri.port != 8443 or ipaddress.ip_address(uri.hostname) != expected:
+                        sys.exit("Public connection file and server configuration disagree.")
+                database = Path(settings["database"])
+                if not database.is_absolute() or not present(database):
+                    sys.exit("Missing server database. Restore the original volume before deploying.")
+                info = database.lstat()
+                if not stat.S_ISREG(info.st_mode) or not info.st_size or not info.st_mode & stat.S_IWUSR:
+                    sys.exit("Invalid server database. Stop and inspect the original volume.")
+            elif (present(unit) or any(present(path) and any(path.iterdir()) for path in (config_dir, data_dir))):
+                sys.exit("Incomplete installation. Restore the original server before deploying.")
+          - /etc/linevpn
+          - /var/lib/linevpn
+          - /etc/systemd/system/linevpn.service
+          - "{{ vpn_public_ip }}"
+      changed_when: false
     - name: Install system packages
       ansible.builtin.apt:
         # An unprivileged SSH user needs setfacl to run checks as linevpn.
@@ -71,50 +118,25 @@
         mode: '0640'
       when: vpn_bootstrap.changed
       no_log: true
-    - name: Check for an existing administrator credential
-      ansible.builtin.stat:
-        path: /etc/linevpn/admin-password
-      register: vpn_admin_file
     - name: Upgrade API certificate SANs while retaining the pinned key
       ansible.builtin.command:
         argv: [/usr/local/bin/linevpn-keygen, -dir, /etc/linevpn, -ip, "{{ vpn_public_ip }}", -ensure-admin-san]
       register: vpn_cert_upgrade
       changed_when: vpn_cert_upgrade.stdout | length > 0
       no_log: true
-    - name: Require a known admin password on first deployment
-      ansible.builtin.assert:
-        that: vpn_admin_file.stat.exists or vpn_admin_password | length > 0
-        fail_msg: Set VPN_ADMIN_PASSWORD or vault_admin_password for the first deployment.
-      no_log: true
-    - name: Hash supplied admin password with byte-length validation
+    - name: Ensure administrator password hash
       ansible.builtin.command:
-        argv: [/usr/local/bin/linevpn-keygen, -hash-admin-password]
+        argv: [/usr/local/bin/linevpn-keygen, -ensure-admin-password, /etc/linevpn/admin-password]
         stdin: "{{ vpn_admin_password }}"
         stdin_add_newline: false
       register: vpn_admin_hash
-      when: vpn_admin_password | length > 0
-      changed_when: false
-      no_log: true
-    - name: Install configured admin password hash
-      ansible.builtin.copy:
-        content: "{{ vpn_admin_hash.stdout | trim }}"
-        dest: /etc/linevpn/admin-password
-        owner: root
-        group: linevpn
-        mode: '0640'
-      when: vpn_admin_password | length > 0
-      no_log: true
-      notify: Restart LineVPN
-    - name: Migrate legacy plaintext administrator password
-      ansible.builtin.command:
-        argv: [/usr/local/bin/linevpn-keygen, -migrate-admin-password, /etc/linevpn/admin-password]
-      register: vpn_admin_migration
-      changed_when: "'changed' in vpn_admin_migration.stdout"
+      changed_when: vpn_admin_hash.stdout == 'changed'
       no_log: true
       notify: Restart LineVPN
     - name: Configure public HTTPS administration
       ansible.builtin.command:
-        argv: [/usr/local/bin/linevpn-keygen, -dir, /etc/linevpn, -public-admin=true]
+        argv: [/usr/local/bin/linevpn-keygen, -dir, /etc/linevpn, "-public-admin={{ vpn_public_admin | string | lower }}"]
+      when: vpn_public_admin | default('') != ''
       register: vpn_admin_visibility
       changed_when: "'changed' in vpn_admin_visibility.stdout"
       no_log: true
@@ -130,6 +152,11 @@
       become_user: linevpn
       ansible.builtin.command: /usr/local/bin/linevpn-server -config /etc/linevpn/server.json -check
       changed_when: false
+    - name: Initialize database only alongside a newly generated identity
+      become_user: linevpn
+      ansible.builtin.command: /usr/local/bin/linevpn-server -config /etc/linevpn/server.json -init-db
+      when: vpn_bootstrap.changed
+      notify: Restart LineVPN
     - name: Install systemd units
       ansible.builtin.template:
         src: "{{ item }}.j2"
@@ -163,11 +190,22 @@
       loop: [linevpn.service, linevpn-renew.timer]
     - name: Apply changes before readiness check
       ansible.builtin.meta: flush_handlers
-    - name: Check API listener
-      ansible.builtin.wait_for:
-        port: 8443
-        host: 127.0.0.1
-        timeout: 30
+    - name: Wait for VPN readiness on the updated server
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8443/readyz
+        ca_path: /etc/linevpn/api-cert.pem
+        use_proxy: false
+        use_netrc: false
+        follow_redirects: none
+        timeout: 5
+      register: vpn_readiness
+      until:
+        - vpn_readiness.status | default(-1) == 200
+        - vpn_readiness.json | default({}) | length == 1
+        - vpn_readiness.json.ok | default(false) is true
+      retries: 15
+      delay: 2
+      no_log: true
     - name: Fetch public API identity over SSH (full profile is issued by admin)
       ansible.builtin.fetch:
         src: /etc/linevpn/bootstrap.txt
@@ -178,22 +216,38 @@
         src: /etc/linevpn/api-cert.pem
         dest: "{{ playbook_dir }}/generated/{{ inventory_hostname }}-api-cert.pem"
         flat: true
-    - name: Read configured public REALITY identity for external TLS verification
+    - name: Read public settings for external HTTPS and REALITY verification
       become_user: linevpn
       ansible.builtin.command:
         argv:
           - python3
           - -c
-          - "import json; print(json.load(open('/etc/linevpn/server.json'))['transport']['sni'])"
-      register: vpn_runtime_sni
+          - |
+            import json
+            with open('/etc/linevpn/server.json') as f:
+                cfg = json.load(f)
+            print(json.dumps({'sni': cfg['transport']['sni'], 'public_admin': cfg.get('public_admin', False)}))
+      register: vpn_runtime
       changed_when: false
-    - name: Save public REALITY identity on the deployment controller
+    - name: Verify configured administration mode before external checks
+      ansible.builtin.assert:
+        that:
+          - (vpn_runtime.stdout | from_json).public_admin is boolean
+          - >-
+            vpn_public_admin | default('') == '' or
+            (vpn_runtime.stdout | from_json).public_admin == (vpn_public_admin | bool)
+    - name: Save public settings on the deployment controller
       delegate_to: localhost
       become: false
       ansible.builtin.copy:
-        content: "{{ vpn_runtime_sni.stdout | trim }}\n"
-        dest: "{{ playbook_dir }}/generated/{{ inventory_hostname }}-reality-sni.txt"
+        content: "{{ item.value }}\n"
+        dest: "{{ playbook_dir }}/generated/{{ inventory_hostname }}-{{ item.name }}.txt"
         mode: '0600'
+      loop:
+        - name: reality-sni
+          value: "{{ (vpn_runtime.stdout | from_json).sni }}"
+        - name: public-admin
+          value: "{{ (vpn_runtime.stdout | from_json).public_admin | lower }}"
   handlers:
     - name: Restart LineVPN
       ansible.builtin.systemd:

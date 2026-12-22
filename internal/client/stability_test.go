@@ -228,25 +228,25 @@ func TestProtectedFailureIsScopedAndCountedOnce(t *testing.T) {
 		defer flow.Close()
 		flow.writes.Store(1)
 		flow.Read(make([]byte, 1))
-		first := c.vpnFailures[key]
+		first := c.vpnFailures[key.via(policy.VPN)]
 		if !c.vpnFailed || first.IsZero() {
 			t.Fatal("asynchronous VPN dial failure ignored")
 		}
 		time.Sleep(time.Second)
 		flow.Write([]byte("retry"))
-		if c.vpnFailures[key] != first {
+		if c.vpnFailures[key.via(policy.VPN)] != first {
 			t.Fatal("read and write double-counted one broken connection")
 		}
-		c.recoverVPNLocked(flowKey{Target: "other.example.com"})
+		c.recoverVPNLocked(activeFlow{Route: policy.VPN, Target: "other.example.com"})
 		time.Sleep(time.Minute)
-		c.recoverVPNLocked(flowKey{Target: "other.example.com"})
+		c.recoverVPNLocked(activeFlow{Route: policy.VPN, Target: "other.example.com"})
 		if !c.vpnFailed {
 			t.Fatal("unrelated reply claimed recovery")
 		}
 		if c.routeFlowLocked(key) != policy.VPN {
 			t.Fatal("error switched routing away from VPN")
 		}
-		c.recoverVPNLocked(key)
+		c.recoverVPNLocked(key.via(policy.VPN))
 		if c.vpnFailed {
 			t.Fatal("same endpoint recovery not recorded")
 		}

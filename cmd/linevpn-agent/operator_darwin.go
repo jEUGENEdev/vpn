@@ -20,10 +20,18 @@ import (
 const operatorDir = "/Library/Application Support/LineVPN"
 
 func openDesktopOperator(_ string) (*desktopOperator, error) {
-	raw, err := os.ReadFile(filepath.Join(operatorDir, "desktop-operator.uid"))
+	identity := filepath.Join(operatorDir, "desktop-operator.uid")
+	info, err := os.Lstat(identity)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+		return nil, errors.New("untrusted desktop operator file")
+	}
+	raw, err := os.ReadFile(identity)
 	if err != nil {
 		return nil, err
 	}
@@ -36,17 +44,31 @@ func openDesktopOperator(_ string) (*desktopOperator, error) {
 	if err != nil || account.Username == "" || strings.ContainsAny(account.Username, ":, \t\n\r") {
 		return nil, errors.New("desktop operator account unavailable")
 	}
-	path := filepath.Join(operatorDir, "desktop-operator.json")
-	token, err := writeOperatorToken(path)
+	// Clear inherited ACLs before writing any credential. Publish the file
+	// with its final ACL by renaming it on the same filesystem.
+	stage, err := os.MkdirTemp(operatorDir, ".operator-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stage)
+	if err = exec.Command("/bin/chmod", "-N", stage).Run(); err != nil {
+		return nil, err
+	}
+	const filename = "desktop-operator.json"
+	path := filepath.Join(stage, filename)
+	session, err := writeOperatorSession(path)
 	if err != nil {
 		return nil, err
 	}
 	if err = exec.Command("/bin/chmod", "+a", "user:"+account.Username+" allow read,readattr", path).Run(); err != nil {
 		return nil, err
 	}
+	if err = os.Rename(path, filepath.Join(operatorDir, filename)); err != nil {
+		return nil, err
+	}
 	// launchctl must enter the active GUI bootstrap before running osascript
 	// as the operator. Keep only this fixed dialog operation across UID drop.
-	cmd := exec.Command(filepath.Join(operatorDir, "linevpn-agent"), "--operator-dialog", uid)
+	cmd := exec.Command(filepath.Join(operatorDir, "set-agent"), "--operator-dialog", uid)
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -91,7 +113,7 @@ func openDesktopOperator(_ string) (*desktopOperator, error) {
 		}
 		return line == "true\n" && ctx.Err() == nil, nil
 	}
-	return &desktopOperator{token: token, confirm: confirm, close: stop}, nil
+	return &desktopOperator{session: session, confirm: confirm, close: stop}, nil
 }
 
 func consoleOperator(uid string) bool {

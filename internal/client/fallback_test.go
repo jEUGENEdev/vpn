@@ -47,21 +47,21 @@ func TestRecoveryIsScopedAndFailureMemoryIsBounded(t *testing.T) {
 	c.ready = true
 	c.config.Profile.Rules = []string{"first.example", "second.example"}
 
-	c.failVPNLocked(flowKey{Target: "first.example", AppID: app.ID})
-	c.failVPNLocked(flowKey{Target: "second.example", AppID: app.ID})
-	c.recoverVPNLocked(flowKey{Target: "first.example", AppID: app.ID})
+	c.failVPNLocked(activeFlow{Route: policy.VPN, Target: "first.example", AppID: app.ID})
+	c.failVPNLocked(activeFlow{Route: policy.VPN, Target: "second.example", AppID: app.ID})
+	c.recoverVPNLocked(activeFlow{Route: policy.VPN, Target: "first.example", AppID: app.ID})
 	if !c.vpnFailed {
 		t.Fatal("one reply concealed another failing peer")
 	}
 	if c.routeFlowLocked(flowKey{Target: "first.example", AppID: app.ID}) != policy.VPN || c.routeFlowLocked(flowKey{Target: "second.example", AppID: app.ID}) != policy.VPN {
 		t.Fatal("recovery changed unrelated route")
 	}
-	c.recoverVPNLocked(flowKey{Target: "second.example", AppID: app.ID})
+	c.recoverVPNLocked(activeFlow{Route: policy.VPN, Target: "second.example", AppID: app.ID})
 	if c.vpnFailed {
 		t.Fatal("recovery was not reported")
 	}
 	for i := 0; i < 1100; i++ {
-		c.failVPNLocked(flowKey{Target: time.Unix(int64(i), 0).String()})
+		c.failVPNLocked(activeFlow{Route: policy.VPN, Target: time.Unix(int64(i), 0).String()})
 	}
 	if len(c.vpnFailures) > 1000 {
 		t.Fatal("unbounded failed peer cache")
@@ -69,7 +69,7 @@ func TestRecoveryIsScopedAndFailureMemoryIsBounded(t *testing.T) {
 	for key := range c.vpnFailures {
 		c.vpnFailures[key] = time.Now().Add(-time.Second)
 	}
-	c.recoverVPNLocked(flowKey{})
+	c.recoverVPNLocked(activeFlow{})
 	if len(c.vpnFailures) != 1000 || !c.vpnFailed {
 		t.Fatal("elapsed time or unrelated data falsely proved recovery")
 	}

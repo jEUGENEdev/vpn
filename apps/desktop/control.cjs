@@ -7,19 +7,25 @@ const base = 'https://127.0.0.1:17891';
 const https=require('node:https');
 const {X509Certificate}=require('node:crypto');
 const settingsActions = new Set(['rules','dismiss','applications','vpn','traffic-mode']);
-const accountActions = new Set(['bootstrap','login','register','pair/claim','pair','revoke','access-key/rotate']);
+const accountActions = new Set(['bootstrap','login','logout','register','pair/claim','pair','revoke','secondary-vpn','access-key/rotate']);
 const ticketPattern = /^[A-Za-z0-9_-]{43}$/;
+
+function agentPath(platform, resources) {
+  if (platform === 'darwin') return '/Library/Application Support/LineVPN/set-agent';
+  if (platform === 'win32') return path.win32.join(resources, 'agent', 'set-agent.exe');
+  throw Error('Управление поддерживается в Windows и macOS');
+}
 
 // Only an opaque request ID is placed in process arguments. Credentials, server
 // profiles and result receipts never enter the elevated command line.
 function elevationCommand(platform, resources, id, systemRoot) {
   if (!ticketPattern.test(id)) throw Error('Неверное подтверждение');
   if (platform === 'darwin') {
-    const command = "'/Library/Application Support/LineVPN/linevpn-agent' --approve-control " + id;
+    const command = "'" + agentPath(platform, resources) + "' --approve-control " + id;
     return ['/usr/bin/osascript', ['-e', 'do shell script ' + JSON.stringify(command) + ' with administrator privileges']];
   }
   if (platform === 'win32') {
-    const agent = path.win32.join(resources, 'agent', 'linevpn-agent.exe');
+    const agent = agentPath(platform, resources);
     const quoted = "'" + agent.replaceAll("'", "''") + "'";
     const script = "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath " + quoted + " -ArgumentList @('--approve-control','" + id + "') -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode";
     return [path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile','-NonInteractive','-Command',script]];
@@ -34,7 +40,7 @@ async function pickExecutable(showDialog, platform=process.platform, resources=p
   else throw Error('Выбор приложения доступен в Windows и macOS');
   const {canceled,filePaths}=await showDialog(options);
   if(canceled||!filePaths.length)return null;
-  const agent=platform==='win32'?path.win32.join(resources,'agent','linevpn-agent.exe'):'/Library/Application Support/LineVPN/linevpn-agent';
+  const agent=agentPath(platform, resources);
   try {
     const {stdout}=await execute(agent,['--identify-application',filePaths[0]],{timeout:30000,maxBuffer:32768,windowsHide:true});
     const info=JSON.parse(stdout);
@@ -43,7 +49,7 @@ async function pickExecutable(showDialog, platform=process.platform, resources=p
   }catch(error){throw Error(error.stderr?.trim()||'Не удалось определить исполняемый файл выбранного приложения.')}
 }
 
-function createControl({token, session, operatorToken, platform=process.platform, resources=process.resourcesPath, systemRoot=process.env.SystemRoot, fetchImpl, execute=run, selectApplication, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
+function createControl({token, session, operatorToken, statusToken, platform=process.platform, resources=process.resourcesPath, systemRoot=process.env.SystemRoot, fetchImpl, execute=run, selectApplication, delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
   let busy=false, grant=null;
   const transport=fetchImpl||((url,options)=>pinnedFetch(url,options,session().certificate));
   async function request(pathName, body, bearer=token) {
@@ -52,6 +58,17 @@ function createControl({token, session, operatorToken, platform=process.platform
     const data=await response.json();
     if(!response.ok)throw Object.assign(Error(data.error||'Служба отклонила запрос'),{status:response.status});
     return data;
+  }
+  // Refresh the owner's read credential on every poll, including power restarts.
+  // A missing ACL grant or an obsolete session only permits the health view.
+  async function readState() {
+    const owner=statusToken?.();
+    if(owner) {
+      try { return await request('state',undefined,owner); }
+      catch(error) { if(error.status!==401)throw error; }
+    }
+    const health=await request('state');
+    return {...health,limited:true};
   }
   async function approved(action,data) {
     const ticket=await request('control/request',{action,data});
@@ -72,15 +89,16 @@ function createControl({token, session, operatorToken, platform=process.platform
   async function waitForPower(enabled) {
     for(let attempt=0;attempt<60;attempt++) {
       let state;
-      try {state=await request('state')}catch { /* refresh certificate and status after the service restarts */ }
+      try {state=await readState()}catch { /* refresh certificate and status after the service restarts */ }
       if(state?.power_error)throw Error(state.power_error);
-      if(state&&!state.power_transition&&state.vpn_enabled===enabled)return state;
+      if(state&&!state.power_transition&&state.vpn_enabled===enabled&&
+        (!enabled||(state.guard===true&&state.tunnel===true)))return state;
       await delay(500);
     }
     throw Error('Служба не подтвердила состояние VPN. Проверьте состояние перед повторным изменением.');
   }
   return async (action,data) => {
-    if(action==='state'&&data===undefined)return request('state');
+    if(action==='state'&&data===undefined)return readState();
     const picking=action==='pick-application'&&data===undefined&&typeof selectApplication==='function';
     if(!picking&&(!(settingsActions.has(action)||accountActions.has(action))||!data||typeof data!=='object'||Array.isArray(data)||Buffer.byteLength(JSON.stringify(data))>30000))throw Error('Неверная команда');
     if(busy)throw Error('Дождитесь завершения текущего действия');
@@ -91,7 +109,12 @@ function createControl({token, session, operatorToken, platform=process.platform
         if(!data)return null;
         action='applications/add';
       }
-      if(accountActions.has(action))return await approved(action,data);
+      if(accountActions.has(action)) {
+        // The service may commit logout even if its receipt never arrives.
+        if(action==='logout')grant=null;
+        const result=await approved(action,data);
+        return action==='secondary-vpn'?await readState():result;
+      }
       if(!grant||grant.expires_at<=Date.now()/1000) {
         const issued=await approved('settings-session',{});
         if(typeof issued?.token!=='string'||!/^[A-Za-z0-9_-]{96}$/.test(issued.token)||!Number.isSafeInteger(issued.expires_at)||issued.expires_at<=Date.now()/1000)throw Error('Неверный сеанс управления настройками');
@@ -99,6 +122,8 @@ function createControl({token, session, operatorToken, platform=process.platform
       }
       try {
         const result=await request('control/settings/'+action,data,grant.token);
+        if(action==='traffic-mode')return await readState();
+        if(action==='applications/add')return data;
         if(action!=='vpn')return result;
       }catch(error) {
         if(error.status===401)grant=null;

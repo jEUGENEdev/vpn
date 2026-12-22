@@ -35,7 +35,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('internal/ui/admin/**', paths)
             self.assertNotIn('internal/ui/**', paths)
             self.assertNotIn('apps/**', paths)
-        self.assertIn('validate-macos', deploy['jobs']['deploy']['needs'])
+        self.assertEqual(set(deploy['jobs']['deploy']['needs']),
+                         {'security', 'validate', 'validate-windows', 'validate-macos'})
         self.assertNotIn('android', deploy['jobs']['deploy']['needs'])
 
     def test_actual_release_preflight_accepts_rebuilds_and_guards_publication(self):

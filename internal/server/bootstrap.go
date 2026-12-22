@@ -14,11 +14,11 @@ import (
 	"github.com/jEUGENEdev/vpn/internal/store"
 )
 
-// bootstrapBaseURI describes the existing server. It must never rotate keys or
+// BootstrapBaseURI describes the existing server. It must never rotate keys or
 // restart the transport when an administrator copies a connection profile.
-func (s *Server) bootstrapBaseURI() (string, error) {
-	ip := net.ParseIP(s.Config.PublicIP)
-	_, port, err := net.SplitHostPort(s.Config.Address)
+func (c Config) BootstrapBaseURI() (string, error) {
+	ip := net.ParseIP(c.PublicIP)
+	_, port, err := net.SplitHostPort(c.Address)
 	if err != nil || ip == nil {
 		return "", errors.New("invalid API address")
 	}
@@ -26,7 +26,7 @@ func (s *Server) bootstrapBaseURI() (string, error) {
 	if err != nil || n == 0 {
 		return "", errors.New("invalid API port")
 	}
-	raw, err := os.ReadFile(s.Config.Cert)
+	raw, err := os.ReadFile(c.Cert)
 	if err != nil {
 		return "", err
 	}
@@ -58,7 +58,7 @@ func checkBootstrap(st store.State, r *http.Request) error {
 }
 
 func (s *Server) bootstrapURI() (string, error) {
-	base, err := s.bootstrapBaseURI()
+	base, err := s.Config.BootstrapBaseURI()
 	if err != nil {
 		return "", err
 	}
@@ -96,7 +96,7 @@ func (s *Server) adminRotateBootstrap(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, errors.New("введите REVOKE-ALL для отзыва всех устройств"))
 		return
 	}
-	base, err := s.bootstrapBaseURI()
+	base, err := s.Config.BootstrapBaseURI()
 	if err != nil {
 		fail(w, 503, errors.New("проверьте адрес API и сертификат перед перевыпуском"))
 		return

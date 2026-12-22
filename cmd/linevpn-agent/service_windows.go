@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
-	"os/exec"
 	"time"
 )
 
@@ -60,9 +60,25 @@ func runService(run func(context.Context) error) error {
 	}
 	return svc.Run("LineVPN", handler{run})
 }
-func tokenPermissions(dir, path string) error {
-	if e := exec.Command("icacls", dir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(RX)").Run(); e != nil {
-		return e
+
+// Replace the entire DACL, including explicit grants from earlier installs.
+// Users can traverse the directory but their access never propagates to files.
+func stateDirectoryPermissions(dir string) error {
+	return setSessionACL(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GRGX;;;BU)")
+}
+
+func publicFilePermissions(path string) error {
+	return setSessionACL(path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;BU)")
+}
+
+func setSessionACL(path, descriptor string) error {
+	sd, err := windows.SecurityDescriptorFromString(descriptor)
+	if err != nil {
+		return err
 	}
-	return exec.Command("icacls", path, "/inheritance:r", "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "*S-1-5-32-545:R").Run()
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }

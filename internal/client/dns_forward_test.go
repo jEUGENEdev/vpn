@@ -18,7 +18,7 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func fullDNSClient(t *testing.T, handler dns.HandlerFunc) *Client {
+func localTCPDNS(t *testing.T, handler dns.HandlerFunc) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -29,15 +29,35 @@ func fullDNSClient(t *testing.T, handler dns.HandlerFunc) *Client {
 	go srv.ActivateAndServe()
 	<-started
 	t.Cleanup(func() { srv.Shutdown() })
+	return listener.Addr().String()
+}
+
+func fullDNSClient(t *testing.T, handler dns.HandlerFunc) *Client {
+	t.Helper()
+	return routedDNSClient(t, map[string]dns.HandlerFunc{"0.0.0.0/0": handler})
+}
+
+func routedDNSClient(t *testing.T, servers map[string]dns.HandlerFunc) *Client {
+	t.Helper()
 	c := testTrafficClient(t)
-	if err = c.SetTrafficMode(TrafficAll); err != nil {
+	if err := c.SetTrafficMode(TrafficAll); err != nil {
 		t.Fatal(err)
 	}
 	c.ready = true
 	c.config.Profile.AppUUID = "configured"
-	// A local test-only freedom redirect stands in for the VPN exit. The
-	// production destination remains a public resolver, never this listener.
-	if err = c.appVPN.Apply(map[string]any{"outbounds": []map[string]any{{"protocol": "freedom", "settings": map[string]any{"redirect": listener.Addr().String(), "finalRules": []map[string]any{{"action": "allow", "ip": []string{"127.0.0.1/32"}}}}}}}); err != nil {
+	// Only the listed destinations reach a listener. Even an unexpected
+	// destination stays local and cannot reach an actual public DNS server.
+	type obj = map[string]any
+	outbounds := []obj{{"tag": "deny", "protocol": "blackhole"}}
+	var rules []obj
+	for ip, handler := range servers {
+		addr := localTCPDNS(t, handler)
+		outbounds = append(outbounds, obj{"tag": addr, "protocol": "freedom", "settings": obj{
+			"redirect": addr, "finalRules": []obj{{"action": "allow", "ip": []string{"127.0.0.1/32"}}},
+		}})
+		rules = append(rules, obj{"type": "field", "ip": []string{ip}, "port": "53", "outboundTag": addr})
+	}
+	if err := c.appVPN.Apply(obj{"log": obj{"loglevel": "none"}, "outbounds": outbounds, "routing": obj{"domainStrategy": "AsIs", "rules": rules}}); err != nil {
 		t.Fatal(err)
 	}
 	c.Direct.Control = func(string, string, syscall.RawConn) error {
@@ -68,6 +88,8 @@ func TestPublicSuffixHostDNS(t *testing.T) {
 					}
 				})
 			}
+			// Both modes must use synthetic addresses beyond the original pool.
+			advancePool(t, c.DNS, 131069)
 			for _, host := range []string{"sdmntprdenmarkeast.oaiusercontent.com", "sdmntprnortheu.oaiusercontent.com"} {
 				for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 					q := new(dns.Msg)
@@ -99,6 +121,72 @@ func TestPublicSuffixHostDNS(t *testing.T) {
 						t.Errorf("%s routes to %q, want %q: %v", addr, target, host, err)
 					}
 				}
+			}
+			// A positive upstream answer must never escape as a real IP at the final limit.
+			advancePool(t, c.DNS, dnsCapacity)
+			for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
+				query, err := new(dns.Msg).SetQuestion("overflow.example.org.", typ).Pack()
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := c.answerDNS(t.Context(), query, netip.MustParseAddr("172.29.255.2"), true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var r dns.Msg
+				if err := r.Unpack(raw); err != nil || r.Rcode != dns.RcodeServerFailure || len(r.Answer) != 0 {
+					t.Fatal("expected SERVFAIL without addresses at the final limit", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnknownFakeIPCannotOpenSocketOrBecomeResolver(t *testing.T) {
+	for _, mode := range []string{TrafficSelective, TrafficAll, TrafficDual} {
+		t.Run(mode, func(t *testing.T) {
+			var attempts atomic.Int32
+			var c *Client
+			if mode == TrafficAll {
+				c = fullDNSClient(t, func(w dns.ResponseWriter, q *dns.Msg) {
+					attempts.Add(1)
+					w.WriteMsg(new(dns.Msg).SetReply(q))
+				})
+			} else {
+				c = testTrafficClient(t)
+				c.config.TrafficMode = mode
+			}
+			c.Direct.Control = func(string, string, syscall.RawConn) error {
+				attempts.Add(1)
+				return errors.New("stop before connect")
+			}
+			query, err := new(dns.Msg).SetQuestion("probe.example.org.", dns.TypeA).Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, literal := range []string{"198.18.0.2", "::ffff:198.18.0.2", "fd04:6c69:6e65::2", "240.0.0.1", "::ffff:240.0.0.1"} {
+				ip := netip.MustParseAddr(literal)
+				if _, err := c.target(ip); err == nil {
+					t.Errorf("unknown address accepted by TUN: %v", ip)
+				}
+				for _, network := range []string{"tcp", "udp"} {
+					// The physical dialer must also filter these addresses after
+					// resolving an otherwise ordinary direct destination.
+					if conn, err := c.Direct.DialContext(t.Context(), network, net.JoinHostPort(literal, "443")); err == nil {
+						conn.Close()
+						t.Fatal("synthetic address reached a physical socket")
+					}
+					if conn, err := c.Dial(t.Context(), network, literal, 443); err == nil {
+						conn.Close()
+						t.Errorf("unknown address connected over %s", network)
+					}
+					if _, err := c.answerDNS(t.Context(), query, ip, network == "tcp"); err == nil {
+						t.Errorf("unknown resolver accepted over %s", network)
+					}
+				}
+			}
+			if attempts.Load() != 0 || len(c.observed) != 0 {
+				t.Fatalf("unknown Fake-IP reached routing or resolver, attempts=%d", attempts.Load())
 			}
 		})
 	}
@@ -343,5 +431,32 @@ func TestFullModeDNSLargeUDPAnswerRequestsTCPRetry(t *testing.T) {
 	}
 	if response.Truncated || len(response.Answer) != 12 {
 		t.Fatal("DNS TCP retry lost records")
+	}
+}
+
+func TestFullDNSBackupAfterRefusal(t *testing.T) {
+	var primary, backup atomic.Int32
+	c := routedDNSClient(t, map[string]dns.HandlerFunc{
+		"1.1.1.1": func(w dns.ResponseWriter, q *dns.Msg) {
+			primary.Add(1)
+			_ = w.WriteMsg(new(dns.Msg).SetRcode(q, dns.RcodeRefused))
+		},
+		"1.0.0.1": func(w dns.ResponseWriter, q *dns.Msg) {
+			backup.Add(1)
+			r := new(dns.Msg).SetReply(q)
+			rr, _ := dns.NewRR("failover.example. 60 IN TXT \"backup\"")
+			r.Answer = []dns.RR{rr}
+			_ = w.WriteMsg(r)
+		},
+	})
+	q := new(dns.Msg).SetQuestion("failover.example.", dns.TypeTXT)
+	wire, _ := q.Pack()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	raw, err := c.answerDNS(ctx, wire, netip.MustParseAddr("172.29.255.2"), false)
+	var r dns.Msg
+	if err != nil || r.Unpack(raw) != nil || r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 ||
+		r.Answer[0].(*dns.TXT).Txt[0] != "backup" || primary.Load() != 1 || backup.Load() != 1 {
+		t.Fatalf("primary=%d backup=%d rcode=%s err=%v", primary.Load(), backup.Load(), dns.RcodeToString[r.Rcode], err)
 	}
 }

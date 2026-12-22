@@ -21,8 +21,10 @@ def read_input(stream):
         raise ValueError('Bootstrap input must be UTF-8.') from None
     if lines and lines[-1] == '':
         lines.pop()
-    if len(lines) != 3:
-        raise ValueError('Expected host, port and VPN admin password.')
+    if len(lines) != 4:
+        raise ValueError('Expected host, port, VPN admin password and publication setting.')
+    if lines[3] not in ('', 'true', 'false'):
+        raise ValueError('VPN_PUBLIC_ADMIN must be true, false or empty.')
     host = ipaddress.ip_address(lines[0])
     if not host.is_global or host.is_multicast or host.is_reserved:
         raise ValueError('host must be a public IP address.')
@@ -31,7 +33,7 @@ def read_input(stream):
     admin = lines[2]
     if not 16 <= len(admin.encode('utf-8')) <= 72 or admin != admin.strip() or '\r' in admin or '\0' in admin:
         raise ValueError('VPN admin password must be 16-72 UTF-8 bytes without surrounding whitespace.')
-    return str(host), int(lines[1]), admin
+    return str(host), int(lines[1]), admin, lines[3]
 
 
 def run(command, *, env=None):
@@ -61,22 +63,26 @@ def verify_binaries():
                 raise RuntimeError('Server binary SHA-256 mismatch.')
 
 
-def local_inventory(host, port):
+def local_inventory(host, port, public_admin=''):
     return {'all': {'children': {'vpn': {'hosts': {'vpn1': {
         'ansible_connection': 'local', 'ansible_host': host, 'ansible_port': port,
         'ansible_python_interpreter': sys.executable,
         'vpn_public_ip': host, 'vpn_ssh_port': port,
+        'vpn_public_admin': public_admin,
         'vpn_admin_password': "{{ lookup('ansible.builtin.env', 'VPN_ADMIN_PASSWORD') }}"
     }}}}}}
 
 
-def verify_server(host, certificate):
+def verify_server(host, certificate, requested):
     spec = importlib.util.spec_from_file_location('actions', ROOT / 'scripts/deploy-actions.py')
     actions = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(actions)
     config = json.loads(Path('/etc/linevpn/server.json').read_text())
-    actions.verify(host, str(certificate), config['transport']['sni'])
-    return config['transport']['sni']
+    enabled = config.get('public_admin', False)
+    if not isinstance(enabled, bool) or (requested and requested != str(enabled).lower()):
+        raise ValueError('Unexpected public admin setting after deployment.')
+    actions.verify(host, str(certificate), config['transport']['sni'], public_admin=enabled)
+    return config['transport']['sni'], enabled
 
 
 def prepare_tools():
@@ -103,7 +109,7 @@ def prepare_tools():
                         raise RuntimeError('Cached tool link has an untrusted target.')
 
 
-def deploy(host, port, admin):
+def deploy(host, port, admin, public_admin=''):
     existing = Path('/etc/linevpn/server.json')
     if existing.exists() and json.loads(existing.read_text()).get('public_ip') != host:
         raise ValueError('Existing LineVPN uses another IP. Update its configuration/certificate explicitly before redeploying.')
@@ -122,7 +128,7 @@ def deploy(host, port, admin):
     run([venv / 'bin/ansible-galaxy', 'collection', 'install', '-r', ansible / 'requirements.yml',
          '-p', TOOLS / 'collections'], env=env)
     inventory = ansible / 'inventory.local.json'
-    inventory.write_text(json.dumps(local_inventory(host, port)), encoding='utf-8')
+    inventory.write_text(json.dumps(local_inventory(host, port, public_admin)), encoding='utf-8')
     inventory.chmod(0o600)
     env['VPN_ADMIN_PASSWORD'] = admin
     try:
@@ -130,11 +136,12 @@ def deploy(host, port, admin):
     finally:
         env.pop('VPN_ADMIN_PASSWORD', None)
     certificate = ansible / 'generated/vpn1-api-cert.pem'
-    reality_sni = verify_server(host, certificate)
+    reality_sni, enabled = verify_server(host, certificate, public_admin)
     profile = ansible / 'generated/vpn1-bootstrap.txt'
     print('LINEVPN_PROFILE_B64=' + base64.b64encode(profile.read_bytes()).decode('ascii'))
     print('LINEVPN_CERT_B64=' + base64.b64encode(certificate.read_bytes()).decode('ascii'))
     print('LINEVPN_REALITY_SNI_B64=' + base64.b64encode(reality_sni.encode('utf-8')).decode('ascii'))
+    print('LINEVPN_PUBLIC_ADMIN=' + str(enabled).lower())
     print('LINEVPN_REMOTE_OK=1', flush=True)
 
 

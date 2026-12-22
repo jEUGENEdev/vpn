@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[[ "$(adb get-serialno)" == emulator-* ]] || { echo 'Use a disposable Android emulator' >&2; exit 1; }
+vpn_existing_fixture=$(adb shell pm list packages dev.linevpn.catalogue.fixture)
+[[ -z "$vpn_existing_fixture" ]] || { echo 'Catalogue fixture already installed' >&2; exit 1; }
 mkdir -p build/native-probe
 printf 'linevpn-native-ok\n' > build/native-probe/probe
 vpn_logcat_pid=''
 vpn_probe_pid=''
+vpn_fixture_dir=$(mktemp -d)
 cleanup() {
   local status=$?
   trap - EXIT
   set +e
+  rm -rf -- "$vpn_fixture_dir"
+  timeout 15s adb uninstall dev.linevpn.catalogue.fixture >/dev/null 2>&1
+  timeout 10s adb shell rm -f /data/local/tmp/linevpn-catalogue-1.apk /data/local/tmp/linevpn-catalogue-2.apk
   timeout 10s adb shell dumpsys connectivity > build/android-connectivity.txt 2>&1
   timeout 10s adb shell 'ip -s addr; ip rule; ip route show table all' > build/android-network.txt 2>&1
   if [[ -n "$vpn_logcat_pid" ]]; then
@@ -22,6 +29,27 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+# Both versions of this code-free package use the same disposable signer.
+vpn_tools="$ANDROID_HOME/build-tools/35.0.0"
+python3 -c 'import secrets; print(secrets.token_hex(16))' > "$vpn_fixture_dir/password"
+keytool -genkeypair -alias fixture -keyalg RSA -validity 2 -dname 'CN=Catalogue fixture' \
+  -keystore "$vpn_fixture_dir/fixture.p12" -storetype PKCS12 -storepass:file "$vpn_fixture_dir/password"
+for version in 1 2; do
+  cat > "$vpn_fixture_dir/AndroidManifest.xml" <<XML
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.linevpn.catalogue.fixture" android:versionCode="$version">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application android:hasCode="false" android:label="Fixture $version"/>
+</manifest>
+XML
+  "$vpn_tools/aapt2" link -I "$ANDROID_HOME/platforms/android-35/android.jar" \
+    --manifest "$vpn_fixture_dir/AndroidManifest.xml" -o "$vpn_fixture_dir/unsigned.apk"
+  "$vpn_tools/zipalign" 4 "$vpn_fixture_dir/unsigned.apk" "$vpn_fixture_dir/$version.apk"
+  "$vpn_tools/apksigner" sign --ks "$vpn_fixture_dir/fixture.p12" --ks-pass "file:$vpn_fixture_dir/password" \
+    "$vpn_fixture_dir/$version.apk"
+  adb push "$vpn_fixture_dir/$version.apk" "/data/local/tmp/linevpn-catalogue-$version.apk"
+done
 # Stream from the start: a final `logcat -t 600` loses the actual failure
 # while instrumentation is shutting down a busy cold-boot emulator.
 adb logcat -c

@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package linevpn.transport;
+option go_package = "github.com/jEUGENEdev/vpn/internal/transport";
+
+// Opaque wire representation of Xray's stock dispatcher.Config.
+message SessionDispatcherConfig {
+  bytes settings = 1;
+}

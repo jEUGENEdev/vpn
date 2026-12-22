@@ -71,7 +71,7 @@ class PasswordSSHTest(unittest.TestCase):
                             profile = base64.b64encode(b'linevpn://127.0.0.1:8443?pin=test\n').decode()
                             cert = base64.b64encode(b'test certificate').decode()
                             sni = base64.b64encode(b'example.org').decode()
-                            channel.sendall(f'LINEVPN_PROFILE_B64={profile}\nLINEVPN_CERT_B64={cert}\nLINEVPN_REALITY_SNI_B64={sni}\nLINEVPN_REMOTE_OK=1\n'.encode())
+                            channel.sendall(f'LINEVPN_PROFILE_B64={profile}\nLINEVPN_CERT_B64={cert}\nLINEVPN_REALITY_SNI_B64={sni}\nLINEVPN_PUBLIC_ADMIN=true\nLINEVPN_REMOTE_OK=1\n'.encode())
                         channel.send_exit_status(1 if command == 'if fail-fixture' else 0)
                         channel.close()
                         # Let the client acknowledge CHANNEL_CLOSE and disconnect
@@ -113,13 +113,13 @@ class PasswordSSHTest(unittest.TestCase):
                 ssh.chmod(0o755)
                 env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                            VPS_HOST='127.0.0.1', VPS_PORT=str(port), VPS_USERNAME='tester',
-                           VPS_PASSWORD=PASSWORD, VPN_ADMIN_PASSWORD=ADMIN,
+                           VPS_PASSWORD=PASSWORD, VPN_ADMIN_PASSWORD=ADMIN, VPN_PUBLIC_ADMIN='true',
                            TEST_KNOWN_HOSTS=str(known_hosts), TEST_ROOT=str(root), TEST_LAUNCHER=str(ROOT / 'deploy.sh'))
                 result = subprocess.run(['bash', '-c', 'source "$TEST_LAUNCHER"; linevpn_root=$TEST_ROOT; prepare_source() { tar -czf "$linevpn_tmp/source.tar.gz" -C "$linevpn_root" -T "$linevpn_root/deploy/source-files.txt"; }; verify_public() { return 0; }; original_validate=$(declare -f validate_inputs); validate_inputs() { local linevpn_host=8.8.8.8; eval "${original_validate/validate_inputs/original_validate}"; original_validate; }; main'],
                                         env=env, capture_output=True, text=True, timeout=45)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('Deployment verified:', result.stdout)
-                self.assertEqual(received, [f'127.0.0.1\n{port}\n{PASSWORD}\n{ADMIN}\n'.encode()])
+                self.assertEqual(received, [f'127.0.0.1\n{port}\n{PASSWORD}\n{ADMIN}\ntrue\n'.encode()])
                 self.assertNotIn(PASSWORD, result.stdout + result.stderr)
                 self.assertFalse(errors, errors)
                 # Optional native PowerShell/SSH.NET smoke check against the same

@@ -74,3 +74,21 @@ func TestPFGuardBlocksBothFamiliesOutsideAgentAndTunnel(t *testing.T) {
 		}
 	}
 }
+
+func TestPFHookPreservesLiveRules(t *testing.T) {
+	const stock = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n"
+	const hook = "anchor \"linevpn\" all\n"
+	for _, live := range []string{stock + hook, "anchor \"other\" all\n" + hook} {
+		if load, err := pfHookUpdate(live); err != nil || load != "" {
+			t.Fatal("ordinary restart would replace active PF rules")
+		}
+	}
+	for _, live := range []string{stock + "anchor \"other\" all\n", "pass out quick all\n", "anchor \"linevpn\" in all\n", "block drop all label \"linevpn\"\n"} {
+		if load, err := pfHookUpdate(live); err == nil || load != "" {
+			t.Fatal("unexpected PF configuration would be overwritten")
+		}
+	}
+	if load, err := pfHookUpdate(stock); err != nil || load != "scrub-anchor \"com.apple/*\"\nanchor \"com.apple/*\"\nanchor \"linevpn\"\n" {
+		t.Fatal("fresh installation lost a system hook")
+	}
+}

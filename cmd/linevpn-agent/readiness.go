@@ -70,14 +70,15 @@ func checkService(ctx context.Context, dir, address string) error {
 	defer response.Body.Close()
 	var state struct {
 		Enabled    *bool  `json:"vpn_enabled"`
-		Tunnel     bool   `json:"tunnel"`
-		Guard      bool   `json:"guard"`
+		Tunnel     *bool  `json:"tunnel"`
+		Guard      *bool  `json:"guard"`
+		Transition bool   `json:"power_transition"`
 		PowerError string `json:"power_error"`
 	}
-	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(&state) != nil || state.Enabled == nil {
+	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 8<<20)).Decode(&state) != nil || state.Enabled == nil || state.Tunnel == nil || state.Guard == nil {
 		return errors.New("service readiness: status response is not valid")
 	}
-	if state.PowerError != "" || (*state.Enabled && (!state.Tunnel || !state.Guard)) {
+	if state.Transition || state.PowerError != "" || *state.Tunnel != *state.Enabled || *state.Guard != *state.Enabled {
 		return errors.New("service readiness: network initialization failed; inspect the service log")
 	}
 	return nil

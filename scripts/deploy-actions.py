@@ -8,6 +8,7 @@ import re
 import socket
 import ssl
 import sys
+import time
 import urllib.request
 import urllib.error
 
@@ -30,6 +31,8 @@ def settings(env):
     admin = env.get('VPN_ADMIN_PASSWORD', '')
     if admin and (not 16 <= len(admin.encode('utf-8')) <= 72 or admin != admin.strip() or '\n' in admin or '\r' in admin or '\0' in admin):
         raise ValueError('VPN_ADMIN_PASSWORD must contain 16-72 UTF-8 bytes without surrounding whitespace')
+    if env.get('VPN_PUBLIC_ADMIN', '') not in ('', 'true', 'false'):
+        raise ValueError('VPN_PUBLIC_ADMIN must be true, false or empty')
     return str(host), int(port)
 
 
@@ -38,35 +41,75 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError('Deployment endpoint redirected')
 
 
-def verify(host, certificate, reality_sni='www.microsoft.com'):
+def wait_ready(opener, url):
+    # A committed change can briefly leave the transport unavailable.
+    # Retry only an explicit 503. A missing endpoint cannot confirm an update.
+    for attempt in range(16):
+        if attempt:
+            time.sleep(2)
+        try:
+            with opener.open(urllib.request.Request(url), timeout=5) as response:
+                body = json.loads(response.read(4096))
+                if (response.status == 200 and isinstance(body, dict)
+                        and len(body) == 1 and body.get('ok') is True):
+                    return
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code == 503:
+                continue
+        except ValueError:
+            pass
+        break
+    raise RuntimeError('VPN readiness check failed')
+
+
+def verify(host, certificate, reality_sni='www.microsoft.com', *, public_admin):
+    if not isinstance(public_admin, bool):
+        raise ValueError('Missing or invalid public_admin setting')
     address = '[' + host + ']' if ':' in host else host
+    base = 'https://' + address + ':8443'
     context = ssl.create_default_context(cafile=certificate)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context), NoRedirect())
-    with opener.open('https://' + address + ':8443/healthz', timeout=20) as response:
-        if response.status != 200 or json.loads(response.read(4096)).get('status') != 'ok':
-            raise RuntimeError('API health check failed')
-    with opener.open('https://' + address + ':8443/', timeout=20) as response:
-        if (response.status != 200 or
-                not response.headers.get('Content-Type', '').startswith('text/html') or
-                b'id="login-form"' not in response.read(65536)):
-            raise RuntimeError('Public admin login page is unavailable')
-    # The page is public; account data, profiles and mutations require a session.
-    protected = [('GET', '/api/admin/accounts'), ('GET', '/api/admin/bootstrap'),
+
+    def check(method, path, expected, content_type=None):
+        request = urllib.request.Request(base + path, method=method,
+            data=b'{}' if method == 'POST' else None, headers={'Content-Type': 'application/json'})
+        try:
+            response = opener.open(request, timeout=20)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            if response.status != expected:
+                raise RuntimeError('Unexpected HTTP status for ' + path)
+            if content_type:
+                if response.headers.get('Content-Type', '').split(';')[0] != content_type:
+                    raise RuntimeError('Unexpected content type for ' + path)
+                return response.read(65536)
+
+    if json.loads(check('GET', '/healthz', 200, 'application/json')).get('status') != 'ok':
+        raise RuntimeError('API health check failed')
+    wait_ready(opener, base + '/readyz')
+    check('GET', '/api/sync', 401)
+    for path, mime in [('/', 'text/html'), ('/app.js', 'text/javascript'),
+                       ('/style.css', 'text/css'), ('/icon.png', 'image/png')]:
+        if public_admin:
+            content = check('GET', path, 200, mime)
+            if not content or (path == '/' and (b'id="login-form"' not in content or
+                                                b'id="accounts"' in content or b'id="server-profile"' in content)):
+                raise RuntimeError('Unexpected admin login page or asset')
+        else:
+            check('GET', path, 404)
+    # A probe must not consume a login attempt when administration is enabled.
+    if not public_admin:
+        check('POST', '/api/admin/login', 404)
+    protected = [('GET', '/panel.html'), ('GET', '/api/admin/accounts'), ('GET', '/api/admin/bootstrap'),
                  ('POST', '/api/admin/bootstrap/rotate'), ('POST', '/api/admin/account'),
                  ('POST', '/api/admin/access-key'), ('POST', '/api/admin/revoke'),
                  ('POST', '/api/admin/logout')]
     for method, path in protected:
-        request = urllib.request.Request('https://' + address + ':8443' + path,
-            data=b'{}' if method == 'POST' else None,
-            headers={'Content-Type': 'application/json'}, method=method)
-        try:
-            with opener.open(request, timeout=20):
-                raise RuntimeError('Admin endpoint accepted an unauthenticated request')
-        except urllib.error.HTTPError as error:
-            if error.code != 401:
-                raise RuntimeError('Admin endpoint did not require authentication') from None
+        check(method, path, 401 if public_admin else 404)
     # REALITY forwards an unauthenticated TLS handshake to its configured target.
     # This checks TLS/target identity, not an authenticated VLESS round trip.
     reality_context = ssl.create_default_context()
@@ -80,7 +123,10 @@ def main():
     parser.add_argument('--certificate', help='Verify the API with the certificate fetched over SSH')
     parser.add_argument('--host', help='Verify a public IP without SSH credentials')
     parser.add_argument('--reality-sni', default='www.microsoft.com')
+    parser.add_argument('--public-admin', choices=('true', 'false'), help='Expected mode from server configuration over SSH')
     args = parser.parse_args()
+    if args.certificate and args.public_admin is None:
+        parser.error('--certificate requires --public-admin')
     try:
         if args.host:
             ip = ipaddress.ip_address(args.host)
@@ -94,12 +140,14 @@ def main():
         return 1
     if args.certificate:
         try:
-            verify(host, args.certificate, args.reality_sni)
+            verify(host, args.certificate, args.reality_sni, public_admin=args.public_admin == 'true')
         except Exception as error:
             print('::error::External deployment check failed (' + type(error).__name__ +
                   '). Check TCP 443/8443, the service and its certificate.', file=sys.stderr)
             return 1
-        print('Verified HTTPS API and public admin login with the SSH-fetched certificate, admin authentication and REALITY TLS handshake on 443.')
+        print(f'Verified HTTPS API and VPN readiness with the SSH-fetched certificate, public_admin={args.public_admin} '
+              'and REALITY TLS handshake on 443. '
+              'Authenticated VPN traffic was not tested on this host.')
     else:
         print('Required deployment secrets are configured and valid.')
     return 0

@@ -20,7 +20,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -55,6 +54,7 @@ func main() {
 		}
 		return
 	}
+	grant := flag.Bool("grant-service-control", false, "grant Windows service start/stop to the installer account")
 	prepare := flag.Bool("prepare-install", false, "prepare a fresh Windows installation after explicit removal")
 	uninstall := flag.Bool("uninstall-state", false, "remove local Windows client state after the service stops")
 	dir := flag.String("data", platform.DefaultDir(), "protected state directory")
@@ -62,6 +62,13 @@ func main() {
 	check := flag.Bool("check-service", false, "wait for authenticated local service readiness without changing state")
 	recover := flag.Bool("recover-network", false, "explicitly restore DNS and remove LineVPN firewall rules")
 	flag.Parse()
+	if *grant {
+		if err := grantServiceControl(); err != nil {
+			reportInstallerError(err)
+			log.Fatal(err)
+		}
+		return
+	}
 	if *prepare || *uninstall {
 		if err := cleanInstallation(*prepare); err != nil {
 			reportInstallerError(err)
@@ -84,14 +91,15 @@ func main() {
 		return
 	}
 	run := func(ctx context.Context) error {
-		for {
+		for ctx.Err() == nil {
 			err := serve(ctx, *dir)
 			// macOS dropped UID: launchd must start a fresh privileged instance.
 			// Windows keeps its service identity and can restart in process.
-			if !errors.Is(err, client.ErrNetworkRestart) || runtime.GOOS == "darwin" || ctx.Err() != nil {
+			if !errors.Is(err, client.ErrNetworkRestart) || runtime.GOOS == "darwin" {
 				return err
 			}
 		}
+		return nil
 	}
 	if *service {
 		if e := runService(run); e != nil {
@@ -105,25 +113,36 @@ func main() {
 		log.Fatal(e)
 	}
 }
-func serve(ctx context.Context, dir string) error {
-	if e := os.MkdirAll(dir, 0700); e != nil {
-		return e
+
+// These are the only two world-readable files. Replace each atomically from
+// private temporary files, never follow or chmod a previous session's inode.
+func publishHealthSession(dir, certificate string) (string, error) {
+	body, err := json.Marshal(map[string]string{"certificate": certificate})
+	if err != nil {
+		return "", err
 	}
-	path := filepath.Join(dir, "ui-token")
-	raw, e := os.ReadFile(path)
-	var token string
-	if e == nil {
-		token = strings.TrimSpace(string(raw))
-	} else if os.IsNotExist(e) {
-		token = secure.Token()
-		if e = secure.Save(path, []byte(token)); e != nil {
-			return e
+	token := secure.Token()
+	for name, data := range map[string][]byte{"ui-token": []byte(token), "ui-session.json": body} {
+		path := filepath.Join(dir, name)
+		if err := secure.Save(path, data); err != nil {
+			return "", err
 		}
-	} else {
-		return e
+		if err := publicFilePermissions(path); err != nil {
+			return "", err
+		}
 	}
-	if e = tokenPermissions(dir, path); e != nil {
-		return e
+	return token, nil
+}
+
+func serve(ctx context.Context, dir string) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	if err := secure.PrepareDirectory(dir); err != nil {
+		return err
+	}
+	if err := stateDirectoryPermissions(dir); err != nil {
+		return err
 	}
 	// Reserve the public endpoint before publishing a fresh private session.
 	ln, e := net.Listen("tcp", "127.0.0.1:17891")
@@ -138,21 +157,13 @@ func serve(ctx context.Context, dir string) error {
 	defer control.Listener.Close()
 	operator, err := openDesktopOperator(dir)
 	if err != nil {
-		log.Printf("desktop operator approval unavailable: %v", err)
+		log.Print("desktop operator session unavailable")
 	}
 	if operator != nil && operator.close != nil {
 		defer operator.close()
 	}
-	// Publish only the public certificate, never the administrative credential.
-	publicSession, e := json.Marshal(map[string]string{"certificate": control.Credentials.Certificate})
+	token, e := publishHealthSession(dir, control.Credentials.Certificate)
 	if e != nil {
-		return e
-	}
-	publicPath := filepath.Join(dir, "ui-session.json")
-	if e = secure.Save(publicPath, publicSession); e != nil {
-		return e
-	}
-	if e = tokenPermissions(dir, publicPath); e != nil {
 		return e
 	}
 	ln = tls.NewListener(ln, control.TLS)
@@ -162,9 +173,7 @@ func serve(ctx context.Context, dir string) error {
 		cancel()
 		return e
 	}
-	defer d.Close()
-	defer cancel()
-	bridge := desktopcontrol.New(token, control.Credentials.Token, control.SettingsKey, d.Client.Handler(control.Credentials.Token, http.NotFoundHandler()), func(action string, data json.RawMessage) (string, error) {
+	bridge := desktopcontrol.New(token, control.Credentials.Token, control.SettingsKey, d.Client.DesktopCommands(control.Credentials.Token), func(action string, data json.RawMessage) (string, error) {
 		state := d.Client.State().(map[string]any)
 		server, _ := state["server"].(string)
 		return desktopcontrol.Description(action, data, server, func(id string) string {
@@ -177,11 +186,19 @@ func serve(ctx context.Context, dir string) error {
 			return id
 		})
 	})
+	restart, workerDone := startNetworkWorker(ctx, d.Client, bridge.SettingsReviewPending)
+	defer func() {
+		cancel()
+		<-workerDone
+		d.Close()
+	}()
 	mux := http.NewServeMux()
-	mux.Handle("/", bridge.Public(desktopHandler(d.Client, token, http.NotFoundHandler())))
+	var statusToken string
 	if operator != nil {
-		mux.Handle("/local/control/confirm", bridge.Operator(operator.token, operator.confirm))
+		statusToken = operator.session.StatusToken
+		mux.Handle("/local/control/confirm", bridge.Operator(operator.session.Token, operator.confirm))
 	}
+	mux.Handle("/", bridge.Public(desktopHandler(d.Client, token, statusToken, http.NotFoundHandler())))
 	h := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 	admin := &http.Server{Handler: bridge.Privileged(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
 	go func() {
@@ -189,8 +206,6 @@ func serve(ctx context.Context, dir string) error {
 			cancel()
 		}
 	}()
-	restart := make(chan struct{})
-	d.Client.SetNetworkController(&servicePower{restart: restart})
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -223,13 +238,38 @@ func serve(ctx context.Context, dir string) error {
 	return e
 }
 
-type servicePower struct {
-	restart chan struct{}
-	once    sync.Once
+// Register power control before either a sync tick or an HTTP action can
+// consume a startup error. The caller cancels and joins this worker on exit.
+func startNetworkWorker(ctx context.Context, c *client.Client, reviewing func() bool) (restart, stopped <-chan struct{}) {
+	power := &servicePower{ctx: ctx, restart: make(chan struct{}), reviewing: reviewing, reviewLimit: time.Now().Add(30 * time.Second)}
+	c.SetNetworkController(power)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	return power.restart, done
 }
 
-func (*servicePower) Check(bool) error { return nil }
+type servicePower struct {
+	ctx         context.Context
+	restart     chan struct{}
+	once        sync.Once
+	reviewing   func() bool
+	reviewLimit time.Time
+}
+
+// A restart invalidates pending approval receipts. Give the user a bounded
+// opportunity to finish an authorized settings prompt (including explicit off).
+func (p *servicePower) DeferNetworkRetry() bool {
+	return time.Now().Before(p.reviewLimit) && p.reviewing()
+}
+
+func (p *servicePower) Check(bool) error { return p.ctx.Err() }
 func (p *servicePower) Apply(bool) error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
 	p.once.Do(func() { close(p.restart) })
 	return client.ErrNetworkRestart
 }

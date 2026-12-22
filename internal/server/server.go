@@ -25,6 +25,7 @@ import (
 )
 
 type Config struct {
+	RequireRecovery   bool                    `json:"require_recovery,omitempty"`
 	AdminAddress      string                  `json:"admin_address,omitempty"`
 	PublicAdmin       bool                    `json:"public_admin,omitempty"`
 	Address           string                  `json:"address"`
@@ -41,21 +42,23 @@ type bucket struct {
 	count int
 }
 type Server struct {
-	Store         *store.Store
-	Config        Config
-	Apply         func(store.State) error
-	ValidateApply func(store.State) error
-	change        sync.Mutex
-	mu            sync.Mutex
-	admins        map[string]session
-	attempts      map[string]bucket
-	adminHash     []byte
-	applyPending  bool
+	Store          *store.Store
+	Config         Config
+	Apply          func(store.State) error
+	ValidateApply  func(store.State) error
+	TransportReady func() bool
+	change         sync.RWMutex
+	mu             sync.Mutex
+	admins         map[string]session
+	attempts       map[string]bucket
+	adminHash      []byte
+	applyPending   bool
 }
 
 var ErrForbidden = errors.New("доступ запрещён")
 var ErrInvalidConfiguration = errors.New("изменение не сохранено: конфигурация VPN недопустима")
 
+const discoveryTTL = 30 * time.Minute
 const maxDiscoveryRequests = 1000
 const maxDismissedTargets = 1000
 
@@ -74,7 +77,7 @@ func New(st *store.Store, c Config, password string, apply func(store.State) err
 	}); e != nil {
 		return nil, e
 	}
-	return &Server{Store: st, Config: c, Apply: apply, admins: map[string]session{}, attempts: map[string]bucket{}, adminHash: hash}, nil
+	return &Server{Store: st, Config: c, Apply: apply, applyPending: apply != nil, admins: map[string]session{}, attempts: map[string]bucket{}, adminHash: hash}, nil
 }
 func JSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -209,14 +212,19 @@ func (s *Server) Expire(now time.Time) error {
 				deleteDevice(st, d)
 			}
 		}
+		for key, q := range st.Requests {
+			if !q.Dismissed {
+				pruneDiscovery(st, key, q, now)
+			}
+		}
 		return nil
 	}); e != nil {
 		return e
 	}
-	if changed || s.applyPending {
+	if changed {
 		return s.applyLocked()
 	}
-	return nil
+	return s.retryLocked()
 }
 func bearer(r *http.Request) string {
 	return strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -228,6 +236,11 @@ func (s *Server) admin(r *http.Request) bool {
 	return ok && time.Now().Before(v.expires)
 }
 func (s *Server) device(r *http.Request) (store.Device, store.Account, error) {
+	// A cached token index must not turn a closed or damaged database into
+	// an authorization decision. Clients only clear keys on 401/403.
+	if !s.Store.Ready() {
+		return store.Device{}, store.Account{}, store.ErrStorage
+	}
 	d, a, ok, err := s.Store.LookupDevice(secure.Hash(bearer(r)))
 	if err != nil {
 		return d, a, err
@@ -247,6 +260,7 @@ func (s *Server) profile(d store.Device, a store.Account, token string) model.Pr
 func (s *Server) Handler(static http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { JSON(w, 200, map[string]string{"status": "ok"}) })
+	mux.HandleFunc("GET /readyz", s.readiness)
 	mux.HandleFunc("POST /api/register", s.register)
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/pair/claim", s.claim)
@@ -288,7 +302,17 @@ func (s *Server) AdminHandler(static http.Handler) http.Handler {
 		JSON(w, 200, map[string]bool{"ok": true})
 	})
 	if static != nil {
-		mux.Handle("/", static)
+		// New embedded files must not become public just by being added to the UI.
+		for _, path := range []string{"/{$}", "/app.js", "/style.css", "/icon.png"} {
+			mux.Handle("GET "+path, static)
+		}
+		mux.HandleFunc("GET /panel.html", func(w http.ResponseWriter, r *http.Request) {
+			if !s.admin(r) {
+				fail(w, http.StatusUnauthorized, ErrForbidden)
+				return
+			}
+			static.ServeHTTP(w, r)
+		})
 	}
 	return securityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
@@ -534,10 +558,11 @@ func (s *Server) syncState(w http.ResponseWriter, r *http.Request) {
 				dismissed = append(dismissed, v.Target)
 			}
 			if v.AccountID == a.ID && !v.Dismissed && !policy.Approved(a.Rules, v.Target) {
-				at, failed := v.FailedDevices[d.ID]
-				v.DirectFailed = failed && time.Since(at) < 30*time.Minute
-				v.FailedDevices = nil
-				requests = append(requests, v)
+				at, reported := v.FailedDevices[d.ID]
+				if reported && time.Since(at) < discoveryTTL {
+					// Never expose another device's target, timestamps or counts.
+					requests = append(requests, model.Request{AccountID: a.ID, Target: v.Target, DirectFailed: v.DirectFailed, FirstSeen: at, LastSeen: at, Count: 1})
+				}
 			}
 		}
 		for _, v := range st.Devices {
@@ -571,6 +596,28 @@ func (s *Server) syncState(w http.ResponseWriter, r *http.Request) {
 	}
 	JSON(w, 200, map[string]any{"profile": s.profile(d, a, ""), "requests": visible, "dismissed": dismissed, "devices": devices})
 }
+
+// Keep one current report per device. The aggregate is only for queue
+// management. Expiring one report must not extend another device's history.
+func pruneDiscovery(st *store.State, key string, q model.Request, now time.Time) bool {
+	var latest time.Time
+	for id, at := range q.FailedDevices {
+		d := st.Devices[id]
+		if now.Sub(at) >= discoveryTTL || d.AccountID != q.AccountID || d.Revoked || !now.Before(d.Expires) {
+			delete(q.FailedDevices, id)
+		} else if at.After(latest) {
+			latest = at
+		}
+	}
+	if len(q.FailedDevices) == 0 {
+		delete(st.Requests, key)
+		return false
+	}
+	q.FirstSeen, q.LastSeen, q.Count = latest, latest, 1
+	st.Requests[key] = q
+	return true
+}
+
 func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 	d, a, e := s.device(r)
 	if e != nil {
@@ -616,23 +663,22 @@ func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 		if !stillAuthorized(st, d) {
 			return ErrForbidden
 		}
+		now := time.Now()
+		for _, target := range resolved {
+			key := a.ID + ":" + target
+			if q, ok := st.Requests[key]; ok && !q.Dismissed {
+				delete(q.FailedDevices, d.ID)
+			}
+		}
 		count := 0
 		dismissed := []string{}
-		for _, q := range st.Requests {
+		for key, q := range st.Requests {
 			if q.AccountID == a.ID {
 				if q.Dismissed {
 					dismissed = append(dismissed, q.Target)
-				} else {
+				} else if pruneDiscovery(st, key, q, now) {
 					count++
 				}
-			}
-		}
-		for _, target := range resolved {
-			key := a.ID + ":" + target
-			if q, ok := st.Requests[key]; ok {
-				delete(q.FailedDevices, d.ID)
-				q.DirectFailed = len(q.FailedDevices) > 0
-				st.Requests[key] = q
 			}
 		}
 		for _, target := range targets {
@@ -649,15 +695,7 @@ func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 						if old.AccountID != a.ID || old.Dismissed {
 							continue
 						}
-						active := false
-						for id, seen := range old.FailedDevices {
-							device := st.Devices[id]
-							if time.Since(seen) < 30*time.Minute && !device.Revoked && time.Now().Before(device.Expires) {
-								active = true
-								break
-							}
-						}
-						if !active && (oldest == "" || old.LastSeen.Before(at)) {
+						if !old.DirectFailed && (oldest == "" || old.LastSeen.Before(at)) {
 							oldest = candidate
 							at = old.LastSeen
 						}
@@ -671,23 +709,17 @@ func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				count++
-				q = model.Request{AccountID: a.ID, Target: target, FirstSeen: time.Now()}
 			}
-			q.Count++
-			q.LastSeen = time.Now()
-			if failures[target] {
-				if q.FailedDevices == nil {
-					q.FailedDevices = map[string]time.Time{}
-				}
-				for id, at := range q.FailedDevices {
-					device := st.Devices[id]
-					if time.Since(at) >= 30*time.Minute || device.Revoked || !time.Now().Before(device.Expires) {
-						delete(q.FailedDevices, id)
-					}
-				}
-				q.FailedDevices[d.ID] = time.Now()
-				q.DirectFailed = true
+			// Legacy targets also need a device timestamp, but cannot create
+			// or refresh a failure. A real failure supersedes legacy reports.
+			if q.DirectFailed && !failures[target] {
+				continue
 			}
+			if !ok || q.DirectFailed != failures[target] {
+				q = model.Request{AccountID: a.ID, Target: target, DirectFailed: failures[target], FailedDevices: map[string]time.Time{}}
+			}
+			q.FailedDevices[d.ID] = now
+			q.FirstSeen, q.LastSeen, q.Count = now, now, 1
 			st.Requests[key] = q
 		}
 		return nil
@@ -746,6 +778,11 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
 			}
 			v.Rules = append(v.Rules, target)
 			v.Rules, _ = policy.Clean(v.Rules)
+			for key, q := range st.Requests {
+				if q.AccountID == a.ID && !q.Dismissed && policy.Matches(target, q.Target) {
+					delete(st.Requests, key)
+				}
+			}
 		} else {
 			out := []string{}
 			for _, rule := range v.Rules {
@@ -804,10 +841,6 @@ func (s *Server) dismiss(w http.ResponseWriter, r *http.Request) {
 		if choices >= maxDismissedTargets {
 			return errDismissedLimit
 		}
-		v, ok := st.Requests[k]
-		if !ok {
-			v = model.Request{AccountID: a.ID, Target: c.Target, FirstSeen: time.Now(), LastSeen: time.Now()}
-		}
 		// Compact covered subdomains without discarding unrelated observations
 		// or previous choices. Existing persisted dismissals need no migration.
 		for key, request := range st.Requests {
@@ -815,10 +848,7 @@ func (s *Server) dismiss(w http.ResponseWriter, r *http.Request) {
 				delete(st.Requests, key)
 			}
 		}
-		v.Dismissed = true
-		v.DirectFailed = false
-		v.FailedDevices = nil
-		st.Requests[k] = v
+		st.Requests[k] = model.Request{AccountID: a.ID, Target: c.Target, Dismissed: true}
 		return nil
 	})
 	if e != nil {

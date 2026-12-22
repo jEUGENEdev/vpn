@@ -13,15 +13,18 @@ foreach ($file in $sourceXml.SelectNodes('//w:File', $ns)) {
     if (-not $file.Source.StartsWith($payload, [StringComparison]::OrdinalIgnoreCase)) { throw 'File outside payload' }
     $sources[$file.Id] = $file.Source.Substring($payload.Length).Replace('\', '/')
 }
+if ($sources['Agent'] -cne 'resources/agent/set-agent.exe') { throw 'Wrong service executable' }
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $installer.OpenDatabase((Resolve-Path $Msi).Path, 0)
-$view = $database.OpenView('SELECT `File`, `Version` FROM `File`')
+$view = $database.OpenView('SELECT `File`, `Version`, `FileName` FROM `File`')
 $view.Execute()
 $checked = 0
 while ($record = $view.Fetch()) {
     $id = $record.StringData(1)
     if (-not $sources.ContainsKey($id)) { throw "Unknown MSI payload file: $id" }
     $relative = $sources[$id]
+    $fileName = $record.StringData(3).Split('|')[-1]
+    if ($fileName -eq 'linevpn-agent.exe' -or ($id -eq 'Agent' -and $fileName -cne 'set-agent.exe')) { throw 'Unexpected MSI agent name' }
     $entry = $expected.file_versions.PSObject.Properties[$relative]
     $version = if ($entry) { $entry.Value.version } else { '' }
     if ($record.StringData(2) -ne $version) { throw "MSI File.Version differs from PE resource: $relative" }
@@ -60,7 +63,8 @@ if (-not $actions.ContainsKey('CheckServiceReady') -or $actions.CheckServiceRead
 if ($actions.CheckServiceReady.Condition -ne 'NOT REMOVE AND NOT UPGRADINGPRODUCTCODE') { throw 'Readiness must not run during removal' }
 Write-Output 'PASS: compiled MSI requires service registration and readiness before commit'
 
-if ($actions.RemoveClientState.Sequence -le $actions.StopServices.Sequence -or $actions.RemoveClientState.Sequence -ge $actions.RemoveFiles.Sequence) { throw 'Removal must clear state after stop, before deleting payload' }
+if ($actions.GrantServiceControl.Sequence -le $actions.CheckServiceReady.Sequence -or $actions.GrantServiceControl.Sequence -ge $actions.InstallFinalize.Sequence) { throw 'Operator rights must follow service readiness' }
+if ($actions.DeleteServices.Sequence -le $actions.StopServices.Sequence -or $actions.RemoveClientState.Sequence -le $actions.DeleteServices.Sequence -or $actions.RemoveClientState.Sequence -ge $actions.RemoveFiles.Sequence) { throw 'Removal must clear state after stop, before deleting payload' }
 if ($actions.PrepareCleanInstall.Sequence -ge $actions.RollbackCleanInstall.Sequence -or $actions.RollbackCleanInstall.Sequence -ge $actions.InstallFiles.Sequence) { throw 'Invalid fresh-install/rollback order' }
 $view = $database.OpenView('SELECT `Source`, `Type` FROM `CustomAction` WHERE `Action` = ''RemoveClientState''')
 $view.Execute()

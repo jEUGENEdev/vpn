@@ -68,3 +68,27 @@ func TestApplicationCredentialDoesNotWidenAddressCredential(t *testing.T) {
 		t.Fatal("app credential survived revocation")
 	}
 }
+
+func TestApplyReplacesStoppedInstanceWithIdenticalConfiguration(t *testing.T) {
+	var r Runtime
+	defer r.Close()
+	if r.Ready() {
+		t.Fatal("uninitialized instance reported ready")
+	}
+	cfg := obj{"log": obj{"loglevel": "none"}, "outbounds": []obj{{"protocol": "blackhole"}}}
+	if err := r.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if r.Ready() {
+		t.Fatal("stopped instance reported ready")
+	}
+	if err := r.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !r.instance.IsRunning() || !r.Ready() {
+		t.Fatal("same configuration kept a stopped Xray instance")
+	}
+}

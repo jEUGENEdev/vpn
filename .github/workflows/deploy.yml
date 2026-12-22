@@ -72,10 +72,12 @@ jobs:
   validate:
     name: Validate deployment
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: '1.27.5', cache: true}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: '3.12'}
       - run: python -m pip install -r deploy/requirements.txt
@@ -97,7 +99,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: '1.27.4', cache: true}
+        with: {go-version: '1.27.5', cache: true}
       - name: Check PowerShell and source packaging
         shell: powershell
         run: ./scripts/test-deploy-windows.ps1
@@ -124,7 +126,7 @@ jobs:
 
   deploy:
     name: Deploy from main
-    needs: [validate]
+    needs: [security, validate, validate-windows, validate-macos]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -137,16 +139,17 @@ jobs:
           VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
           VPS_PASSWORD: ${{ secrets.VPS_PASSWORD }}
           VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPN_PUBLIC_ADMIN: ${{ vars.VPN_PUBLIC_ADMIN }}
           VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
         run: python3 scripts/deploy-actions.py
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: '1.27.4', cache: true}
+        with: {go-version: '1.27.5', cache: true}
       - name: Test server and transport
         run: go test -race ./internal/policy ./internal/secure ./internal/server ./internal/transport
       - name: Build server on the runner
         run: bash scripts/package-server.sh
       - name: Save verified manual deployment bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpn-server-bundle
           path: build/linevpn-server-bundle.tar.gz
@@ -167,6 +170,7 @@ jobs:
           VPS_PASSWORD: ${{ secrets.VPS_PASSWORD }}
           VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPN_PUBLIC_ADMIN: ${{ vars.VPN_PUBLIC_ADMIN }}
           VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
           ANSIBLE_SSH_PASSWORD_MECHANISM: sshpass
         run: |
@@ -176,9 +180,11 @@ jobs:
           cd deploy/ansible
           ansible-playbook -i inventory.github.yml deploy.yml
           cd ../..
-          python scripts/deploy-actions.py --certificate deploy/ansible/generated/vpn1-api-cert.pem --reality-sni "$(cat deploy/ansible/generated/vpn1-reality-sni.txt)"
+          python scripts/deploy-actions.py --certificate deploy/ansible/generated/vpn1-api-cert.pem \
+            --reality-sni "$(cat deploy/ansible/generated/vpn1-reality-sni.txt)" \
+            --public-admin "$(cat deploy/ansible/generated/vpn1-public-admin.txt)"
       - name: Save client bootstrap and public certificate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpn-client-bootstrap
           path: |

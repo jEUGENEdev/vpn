@@ -6,19 +6,47 @@ import android.content.Intent;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.os.Bundle;
+import android.os.ResultReceiver;
 import org.json.JSONObject;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
 import java.io.InputStream;
 
 /** Only in the test APK: an ordinary unbound socket in a separate application. */
 public class ScopeProbeReceiver extends BroadcastReceiver {
+    // Keep both peer sockets alive until the instrumented client closes TCP.
+    // Nothing is forwarded and neither socket accepts off-device connections.
+    private void serveLoopback(ResultReceiver callback) throws java.io.IOException {
+        InetAddress local = InetAddress.getByName("127.0.0.1");
+        try (ServerSocket server = new ServerSocket(0, 1, local);
+             DatagramSocket relay = new DatagramSocket(0, local)) {
+            Bundle ports = new Bundle();
+            ports.putInt("tcp", server.getLocalPort());
+            ports.putInt("udp", relay.getLocalPort());
+            server.setSoTimeout(4000);
+            callback.send(0, ports);
+            try (Socket control = server.accept()) {
+                control.setSoTimeout(4000);
+                control.getInputStream().read();
+            }
+        }
+    }
+
     @Override public void onReceive(Context context, Intent intent) {
         PendingResult pending = goAsync();
         new Thread(() -> {
             JSONObject result = new JSONObject();
             try {
+                ResultReceiver callback = intent.getParcelableExtra("loopback");
+                if (callback != null) {
+                    serveLoopback(callback);
+                    return;
+                }
                 result.put("uid", android.os.Process.myUid());
                 ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
                 Network active = cm.getActiveNetwork();
@@ -38,7 +66,7 @@ public class ScopeProbeReceiver extends BroadcastReceiver {
             } catch (Exception error) {
                 try { result.put("error", error.getClass().getSimpleName()); } catch (Exception ignored) { }
             } finally {
-                pending.setResultData(result.toString());
+                if (!intent.hasExtra("loopback")) pending.setResultData(result.toString());
                 pending.finish();
             }
         }, "scope-probe").start();

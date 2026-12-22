@@ -10,7 +10,7 @@ import (
 
 func TestOpenRestrictsExistingDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
-	st, err := Open(path)
+	st, err := Initialize(path)
 	if err != nil {
 		t.Fatal(err)
 	}
