@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths: ['packaging/installer-release.txt']
+  # Rehearse a release request on disposable runners without using the publishing key.
+  pull_request:
+    paths: ['packaging/installer-release.txt']
   workflow_dispatch:
     inputs:
       publish:
@@ -14,7 +17,7 @@ permissions:
   contents: read
 concurrency:
   group: installers-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   security:
     uses: ./.github/workflows/security.yml
@@ -38,7 +41,7 @@ jobs:
               exit 1
             fi
             if [ "${GITHUB_EVENT_NAME:-}" = push ]; then
-              test "$(cat packaging/installer-release.txt)" = "$(python3 scripts/package_version.py)"
+              test "$(head -n 1 packaging/installer-release.txt)" = "$(python3 scripts/package_version.py)"
             fi
             python3 scripts/package_version.py --check-newer
           fi
@@ -215,7 +218,7 @@ jobs:
       matrix:
         include:
           - {arch: amd64, runner: macos-15-intel}
-          - {arch: arm64, runner: macos-15}
+          - {arch: arm64, runner: macos-26}
     env:
       LINEVPN_MACOS_SIGNING: preview
     steps:

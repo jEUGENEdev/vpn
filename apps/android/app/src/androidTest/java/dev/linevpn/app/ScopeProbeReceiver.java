@@ -32,6 +32,11 @@ public class ScopeProbeReceiver extends BroadcastReceiver {
             callback.send(0, ports);
             try (Socket control = server.accept()) {
                 control.setSoTimeout(4000);
+                // Signal readiness over Binder, keeping the data socket silent.
+                Bundle accepted = new Bundle();
+                accepted.putInt("clientPort", control.getPort());
+                accepted.putInt("uid", android.os.Process.myUid());
+                callback.send(1, accepted);
                 control.getInputStream().read();
             }
         }

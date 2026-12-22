@@ -29,11 +29,11 @@ function Assert-WfpState([string]$Phase) {
         $env:LINEVPN_WFP_TUN_INDEX = $tun[0].InterfaceIndex
     }
     $env:LINEVPN_WFP_EXPECT = $Phase
-    & $wfpTest '-test.run=^TestNativeWFPState$' -test.v
+    & $wfpTest '-test.run=^TestNativeWFPState$' '-test.v'
     if ($LASTEXITCODE -ne 0) { throw "Unexpected WFP state ($Phase)" }
 }
 Assert-WfpState removed
-& $wfpTest '-test.run=^(TestLegacyUninstallCleanup|TestWFP.*)$' -test.v
+& $wfpTest '-test.run=^(TestLegacyUninstallCleanup|TestWFP.*)$' '-test.v'
 if ($LASTEXITCODE -ne 0) { throw "Legacy WFP migration failed" }
 try {
     $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"')) -Wait -PassThru
@@ -89,7 +89,7 @@ try {
     Write-Output 'Service ready; checking DNS and direct traffic'
     $answer = Resolve-DnsName example.com -Server 172.29.255.2 -Type A -DnsOnly -QuickTimeout
     if (-not ($answer.IPAddress -match '^198\.(18|19)\.')) { throw 'TUN DNS did not return a fake IP' }
-    & curl.exe --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
+    & curl.exe -q --noproxy '*' --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -ne 0) { throw 'Unapproved direct connection failed' }
     $state = Get-SetState
     if (@($state.requests | Where-Object { $_.target -eq '1.1.1.1' }).Count -ne 0) { throw 'Healthy direct traffic produced a proposal' }
@@ -98,7 +98,7 @@ try {
     $decision = @{id=$curlApp.id;decision='trusted'} | ConvertTo-Json
     $decision | python scripts/desktop_control_fixture.py applications | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not approve application through private control' }
-    & curl.exe --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
+    & curl.exe -q --noproxy '*' --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -eq 0) { throw 'Offline trusted app bypassed VPN' }
     $decision = @{id=$curlApp.id;decision='addresses'} | ConvertTo-Json
     $decision | python scripts/desktop_control_fixture.py applications | Out-Null
@@ -106,7 +106,7 @@ try {
     try { '{"target":"1.1.1.1","action":"approve","revision":0}' | python scripts/desktop_control_fixture.py rules | Out-Null } catch { }
     $state = Get-SetState
     if ($state.pending_protection -notcontains '1.1.1.1') { throw 'Approval not protected locally' }
-    & curl.exe --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
+    & curl.exe -q --noproxy '*' --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -eq 0) { throw 'Offline approved address bypassed VPN' }
     python scripts/test-desktop-power.py
     if ($LASTEXITCODE -ne 0) { throw 'Native power cycle regression failed' }
@@ -114,7 +114,7 @@ try {
     $worker = Get-Process -Id (Get-CimInstance Win32_Service -Filter "Name='LineVPN'").ProcessId
     Stop-Service -Name LineVPN
     if (-not $worker.WaitForExit(30000)) { throw 'Stopped service still has a worker' }
-    & curl.exe --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
+    & curl.exe -q --noproxy '*' --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -eq 0) { throw 'Stopping the service released the guard' }
     Start-Service -Name LineVPN
     Assert-WfpState active
@@ -124,7 +124,7 @@ try {
     Stop-Process -Id $vpnProcess -Force
     (Get-Service LineVPN).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
     Assert-WfpState crashed
-    & curl.exe --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
+    & curl.exe -q --noproxy '*' --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -eq 0) { throw 'Protected traffic escaped after process termination' }
     Set-Service LineVPN -StartupType Automatic
     Start-Service LineVPN
@@ -139,7 +139,7 @@ try {
     if (Get-Service LineVPN -ErrorAction SilentlyContinue) { throw 'Service survived uninstall' }
     if ((Test-Path $agent) -or (Test-Path $legacyAgent)) { throw 'Agent survived uninstall' }
     Assert-WfpState removed
-    & curl.exe --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
+    & curl.exe -q --noproxy '*' --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -ne 0) { throw 'Network failed after uninstall' }
     Resolve-DnsName example.com -Type A -DnsOnly -QuickTimeout | Out-Null
     $nativeOK = $true

@@ -49,14 +49,25 @@ public class VpnSmokeTest {
         String local = "127.0.0.1";
         try (Socket control = new Socket(Proxy.NO_PROXY); DatagramSocket data = new DatagramSocket()) {
             control.connect(new InetSocketAddress(local, ports.getInt("tcp")), 2000);
+            // connect() may finish while the connection is still in the listener's
+            // queue. Wait for the specific peer socket before querying its owner.
+            Bundle accepted = replies.poll(5, TimeUnit.SECONDS);
+            assertNotNull("Companion fixture did not accept the connection", accepted);
+            assertEquals("Unexpected peer socket", control.getLocalPort(), accepted.getInt("clientPort"));
+            int fixtureUid = context.getPackageManager().getPackageUid(probe.getComponent().getPackageName(), 0);
+            assertNotEquals("Companion must run under a separate UID", android.os.Process.myUid(), fixtureUid);
+            assertEquals("Unexpected companion UID", fixtureUid, accepted.getInt("uid"));
             data.connect(InetAddress.getByName(local), ports.getInt("udp"));
             // Same reverse tuple as the Go SOCKS5 handshake, before sending any bytes.
             String tcp = resolver.resolve("tcp", local, control.getPort(), local, control.getLocalPort());
             String udp = resolver.resolve("udp", local, data.getPort(), local, data.getLocalPort());
             assertFalse("Android could not identify the TCP listener's owner", tcp.isEmpty());
             assertFalse("Android could not identify the UDP relay's owner", udp.isEmpty());
-            assertEquals(signedID, new JSONObject(tcp).getString("id"));
-            assertEquals(signedID, new JSONObject(udp).getString("id"));
+            for (String owner : new String[]{tcp, udp}) {
+                JSONObject identity = new JSONObject(owner);
+                assertEquals(fixtureUid, identity.getInt("android_uid"));
+                assertEquals(signedID, identity.getString("id"));
+            }
         }
     }
 
