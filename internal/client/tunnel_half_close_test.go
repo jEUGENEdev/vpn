@@ -238,6 +238,14 @@ func TestTCPUploadHalfCloseLifecycle(t *testing.T) {
 
 func configureHalfCloseXHTTP(t *testing.T, c *Client) {
 	t.Helper()
+	configureLoopbackXHTTP(t, c, "::1")
+}
+func configureLoopbackXHTTP(t *testing.T, c *Client, host string) {
+	t.Helper()
+	ip := netip.MustParseAddr(host)
+	if !ip.IsLoopback() {
+		t.Fatal("only loopback addresses permitted")
+	}
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("local REALITY target"))
 	}))
@@ -259,12 +267,12 @@ func configureHalfCloseXHTTP(t *testing.T, c *Client) {
 		PrivateKey: base64.RawURLEncoding.EncodeToString(key.Bytes()), PublicKey: base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()),
 		SNI: "example.com", Target: target.Listener.Addr().String(), ShortID: "12ab34cd", Path: "/half-close-test"}
 	st := store.Empty()
-	st.Accounts["a"] = store.Account{Account: model.Account{ID: "a", Status: "active", Rules: []string{"::1"}}}
+	st.Accounts["a"] = store.Account{Account: model.Account{ID: "a", Status: "active", Rules: []string{host}}}
 	device := store.Device{Device: model.Device{ID: "d", AccountID: "a", Expires: time.Now().Add(time.Hour)}, Secret: secure.UUID()}
 	st.Devices["d"] = device
 	cfg := transport.ServerConfig(st, options, time.Now())
 	// Loopback is permitted only in this test fixture.
-	cfg["outbounds"].([]map[string]any)[1]["settings"] = map[string]any{"finalRules": []map[string]any{{"action": "allow", "ip": []string{"::1/128"}}}}
+	cfg["outbounds"].([]map[string]any)[1]["settings"] = map[string]any{"finalRules": []map[string]any{{"action": "allow", "ip": []string{netip.PrefixFrom(ip, ip.BitLen()).String()}}}}
 	var server transport.Runtime
 	if err := server.Apply(cfg); err != nil {
 		t.Fatal(err)
@@ -273,7 +281,7 @@ func configureHalfCloseXHTTP(t *testing.T, c *Client) {
 		c.Close()
 		server.Close()
 	})
-	p := model.Profile{AccountID: "a", DeviceID: "d", Status: "active", Rules: []string{"::1"}, UUID: device.Secret,
+	p := model.Profile{AccountID: "a", DeviceID: "d", Status: "active", Rules: []string{host}, UUID: device.Secret,
 		Server: "127.0.0.1", Port: port, SNI: options.SNI, PublicKey: options.PublicKey, ShortID: options.ShortID, Path: options.Path}
 	if err := c.apply(p); err != nil {
 		t.Fatal(err)

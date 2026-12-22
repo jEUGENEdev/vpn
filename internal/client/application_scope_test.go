@@ -433,3 +433,26 @@ func TestAndroidIncompleteCatalogueDoesNotExpandTrust(t *testing.T) {
 		t.Fatal("stale package acquired trust with no identity confirmation")
 	}
 }
+
+func TestManualReplacementWithoutInitialInventory(t *testing.T) {
+	c, _, old := androidScopeClient(t, TrafficSelective)
+	other := old
+	other.ID, other.Path, other.AndroidUID = strings.Repeat("c", 64), "example.other", 10002
+	c.apps[other.ID] = model.Application{ApplicationInfo: other, Decision: "trusted"}
+	c.appInventory = nil // saved grants after a failed startup enumeration
+	c.catalogueError = "PackageManager unavailable"
+	replacement := old
+	replacement.ID = strings.Repeat("b", 64)
+	picker := &packagePicker{packageInfo: replacement}
+	c.SetNetworkController(picker)
+	added, err := c.addAndroidPackage(replacement.Path)
+	if err != nil || added.Decision != "pending" {
+		t.Fatal("unverified replacement", err)
+	}
+	if c.applicationAllowedLocked(old.ID) || c.applicationAllowedLocked(replacement.ID) || !c.applicationAllowedLocked(other.ID) {
+		t.Fatal("manual replacement retained old trust or removed unrelated scope")
+	}
+	if len(picker.apps) != 1 || picker.apps[0].ID != other.ID {
+		t.Fatal("stale allowlist after signer change")
+	}
+}

@@ -242,10 +242,11 @@ func (c *Client) updateInstalledApplications(installed []model.ApplicationInfo, 
 	next := maps.Clone(c.apps)
 	inventory := make(map[string]bool, len(installed))
 	if !full {
-		inventory = maps.Clone(c.appInventory)
+		// If the initial enumeration failed, preserve the saved scope for
+		// all other packages, but retire a previous signer of this one.
 		for id, app := range c.apps {
-			if app.Path == installed[0].Path {
-				delete(inventory, id)
+			if app.Path != installed[0].Path && (c.appInventory == nil || c.appInventory[id]) {
+				inventory[id] = true
 			}
 		}
 	}
@@ -256,9 +257,7 @@ func (c *Client) updateInstalledApplications(installed []model.ApplicationInfo, 
 			return errors.New("неверный каталог Android")
 		}
 		paths[info.Path] = true
-		if inventory != nil {
-			inventory[info.ID] = true
-		}
+		inventory[info.ID] = true
 		app, exists := c.apps[info.ID]
 		if !exists {
 			app = model.Application{ApplicationInfo: info, FirstSeen: time.Now()}
@@ -268,7 +267,7 @@ func (c *Client) updateInstalledApplications(installed []model.ApplicationInfo, 
 		next[info.ID] = app
 	}
 	for id, app := range next {
-		if inventory != nil && !inventory[id] && app.Decision == "pending" {
+		if !inventory[id] && app.Decision == "pending" {
 			delete(next, id)
 		}
 	}

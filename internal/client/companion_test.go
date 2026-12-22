@@ -179,3 +179,28 @@ func TestDualManualPackageReplacementClosesCompanion(t *testing.T) {
 		t.Fatal("a different signer retained the old proxy sessions")
 	}
 }
+
+func TestDualCatalogueRebindsCompanionUID(t *testing.T) {
+	c := testTrafficClient(t)
+	c.identity.Platform = "android"
+	app := testApp("a")
+	app.Platform, app.Path, app.AndroidUID = "android", "example.proxy", 10001
+	if err := c.SetInstalledApplications([]model.ApplicationInfo{app}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.secondaryAction(map[string]any{"confirm": true, "app_id": app.ID, "port": float64(1080), "endpoint": "1.1.1.1:443"}); err != nil {
+		t.Fatal(err)
+	}
+	left, right := net.Pipe()
+	defer right.Close()
+	c.active[left] = activeFlow{Target: "ordinary.test", AppID: testApp("b").ID, Network: "udp", Port: 443, Route: policy.Secondary}
+	epoch := c.routeEpoch
+	app.Name = "New label"
+	if err := c.SetInstalledApplications([]model.ApplicationInfo{app}); err != nil || len(c.active) != 1 || c.routeEpoch != epoch {
+		t.Fatal("proxy rename closed sessions", err)
+	}
+	app.AndroidUID++
+	if err := c.SetInstalledApplications([]model.ApplicationInfo{app}); err != nil || len(c.active) != 0 || c.routeEpoch == epoch {
+		t.Fatal("proxy UID change retained stale sessions", err)
+	}
+}

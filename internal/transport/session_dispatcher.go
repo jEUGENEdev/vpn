@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy"
 	xtransport "github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -61,10 +62,23 @@ func (d *sessionDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 	return d.Dispatcher.DispatchLink(ctx, dest, link)
 }
 
-// VLESS in this server configuration has no asynchronous dispatch path.
-// Do not silently admit an untracked stream after a dependency change.
-func (d *sessionDispatcher) Dispatch(context.Context, xnet.Destination) (*xtransport.Link, error) {
-	return nil, errors.New("untracked server dispatch")
+// Xray's mux worker dispatches UDP substreams asynchronously. Use native
+// pipes (including the concrete reader required by XUDP) and the same
+// authenticated admission path as TCP. An outbound must remain cancellable
+// by the server even when XUDP would otherwise keep it until idle timeout.
+func (d *sessionDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*xtransport.Link, error) {
+	opts := pipe.OptionsFromContext(ctx)
+	upstream, write := pipe.New(opts...)
+	read, downstream := pipe.New(opts...)
+	ctx = session.ContextWithTimeoutOnly(ctx, false)
+	go func() {
+		defer upstream.Interrupt()
+		defer downstream.Close()
+		if err := d.DispatchLink(ctx, dest, &xtransport.Link{Reader: upstream, Writer: downstream}); err != nil {
+			downstream.Interrupt()
+		}
+	}()
+	return &xtransport.Link{Reader: read, Writer: write}, nil
 }
 
 // Use a dedicated protobuf type so registration never changes the default

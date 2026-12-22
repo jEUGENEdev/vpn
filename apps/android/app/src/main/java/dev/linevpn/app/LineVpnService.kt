@@ -55,13 +55,15 @@ class LineVpnService : VpnService() {
                 catch (_: Exception) {
                     if (destroyed) return@execute
                     android.util.Log.e("LineVPN", "Application scope update failed")
-                    NativeNotifications.show(this@LineVpnService, NativeNotifications.Notice.CATALOGUE) { !destroyed }
+                    // The monitor reports the independent, retryable scan
+                    // error only while the current session is still enabled.
+                    monitor()
                 }
             }
         }
     }
     // Worker only. Read without consuming. Advance the cursor only after
-    // Android accepts a notification or its normal rate limit applies.
+    // delivery, rate limiting, or skipping an obsolete or opted-out event.
     private var lastEvent = 0L
     private var lastText = ""
     private var lastVersion = 0L
@@ -72,7 +74,6 @@ class LineVpnService : VpnService() {
         published = url
         main.post { if (!destroyed) ControlUI.publish(url) }
     }
-
 
     private fun monitor() {
         if (destroyed) return
@@ -123,6 +124,10 @@ class LineVpnService : VpnService() {
                 } catch (_: SecurityException) {
                     // A permission change must not prevent skipping opted-out events.
                 }
+            }
+            if (snapshot.optBoolean("catalogue_pending") && snapshot.getBoolean("vpn_enabled") &&
+                    !snapshot.optBoolean("power_transition") && current()) {
+                NativeNotifications.show(this, NativeNotifications.Notice.CATALOGUE, ::current)
             }
             val events = snapshot.optJSONArray("events") ?: return
             for (i in 0 until events.length()) {
@@ -183,27 +188,27 @@ class LineVpnService : VpnService() {
                     override fun installedApplications(): String = applicationResolver.installed().toString()
                     override fun openTunnel(all: Boolean, applications: String): Long {
                         return synchronized(tunnelLock) {
-                        if (destroyed) throw IllegalStateException("VPN service stopped")
-                        val builder = Builder().setSession("Сеть").setMtu(1400)
-                            .addAddress("172.29.255.1", 30).addAddress("fd04:6c69:6e65:ffff::1", 126)
-                            .addRoute("0.0.0.0", 0).addRoute("::", 0).addDnsServer("172.29.255.2")
-                            .setBlocking(true)
-                        applicationResolver.applyScope(builder, all, applications)
-                        check(!destroyed) { "VPN service stopped" }
-                        val descriptor = builder.establish() ?: return@synchronized -1L
-                        // Keep the interface alive if Go fails to start its packet stack.
-                        // Only explicit off (without lockdown) releases the retained FD.
-                        val previous = retainedTunnel
-                        retainedTunnel = descriptor
-                        try { previous?.close() } catch (_: Exception) {
-                            android.util.Log.w("LineVPN", "Previous tunnel descriptor close failed")
-                        }
-                        // establish() has already replaced the old interface.
-                        // Duplication failure must retain the NEW interface too.
-                        ParcelFileDescriptor.dup(descriptor.fileDescriptor).use {
-                            check(it.fd > 0) { "Android не выдал дескриптор VPN" }
-                            it.detachFd().toLong()
-                        }
+                            if (destroyed) throw IllegalStateException("VPN service stopped")
+                            val builder = Builder().setSession("Сеть").setMtu(1400)
+                                .addAddress("172.29.255.1", 30).addAddress("fd04:6c69:6e65:ffff::1", 126)
+                                .addRoute("0.0.0.0", 0).addRoute("::", 0).addDnsServer("172.29.255.2")
+                                .setBlocking(true)
+                            applicationResolver.applyScope(builder, all, applications)
+                            check(!destroyed) { "VPN service stopped" }
+                            val descriptor = builder.establish() ?: return@synchronized -1L
+                            // Keep the interface alive if Go fails to start its packet stack.
+                            // Only explicit off (without lockdown) releases the retained FD.
+                            val previous = retainedTunnel
+                            retainedTunnel = descriptor
+                            try { previous?.close() } catch (_: Exception) {
+                                android.util.Log.w("LineVPN", "Previous tunnel descriptor close failed")
+                            }
+                            // establish() has already replaced the old interface.
+                            // Duplication failure must retain the NEW interface too.
+                            ParcelFileDescriptor.dup(descriptor.fileDescriptor).use {
+                                check(it.fd > 0) { "Android не выдал дескриптор VPN" }
+                                it.detachFd().toLong()
+                            }
                         }
                     }
                     override fun closeTunnel() { releaseTunnel() }

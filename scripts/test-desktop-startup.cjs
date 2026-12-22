@@ -10,7 +10,7 @@ class Window {
  removeMenu(){} on(){} async loadURL(){loads++;} show(){} focus(){}
 }
 class Tray {setToolTip(){} on(){} setContextMenu(){}}
-class Notice {constructor(options){notices.push(options)} on(){} show(){}}
+class Notice {static isSupported(){return true} constructor(options){notices.push(options)} on(){} show(){}}
 const electron={app,BrowserWindow:Window,ipcMain:{on(){},handle(){}},Notification:Notice,
  dialog:{showMessageBox:async(_window,options)=>{dialogs.push(options);return {response:0}}},shell:{},Tray,
  Menu:{buildFromTemplate:x=>x},nativeImage:{createFromPath:()=>({})},screen:{getPrimaryDisplay:()=>({workAreaSize:{width:1440,height:1000}})}};

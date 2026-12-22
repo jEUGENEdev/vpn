@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 
 type slowService struct {
 	idleService
+	first   sync.Once
 	entered chan struct{}
 	release chan struct{}
 }
@@ -32,7 +34,7 @@ func (p *slowService) OpenTunnel(bool, string) (int64, error) {
 }
 
 func (p *slowService) WaitTunnelReady(string) error {
-	close(p.entered)
+	p.first.Do(func() { close(p.entered) })
 	<-p.release
 	return errors.New("test interface unavailable")
 }

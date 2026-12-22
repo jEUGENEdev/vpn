@@ -45,12 +45,17 @@ object NotificationManager {
     data class Channel(val importance: Int)
     fun getNotificationChannel(id: String): Channel? = Channel(1)
     var enabled = true
+    var denyAlertOnce = false
     val notices = mutableListOf<Pair<Int, Notification>>()
     fun areNotificationsEnabled() = enabled
     val cancelled = mutableSetOf<Int>()
     fun cancel(id: Int) { cancelled.add(id) }
     fun notify(id: Int, n: Notification) {
         if (!enabled) throw SecurityException()
+        if (id > 1 && denyAlertOnce) {
+            denyAlertOnce = false
+            throw SecurityException()
+        }
         notices.add(id to n)
     }
 }
@@ -82,7 +87,8 @@ class JSONArray(val rows: List<JSONObject>) {
 object Mobile {
     var state = mapOf<String, Any>()
     fun url() = "http://127.0.0.1:1234/#token=fixture"
-    fun notificationsCurrent(v: Long) = state["version"] == v
+    var invalidated = false
+    fun notificationsCurrent(v: Long) = !invalidated && state["version"] == v
     fun notificationSnapshot(guard: Boolean, lastEvent: Long) = state
 }
 object ControlUI { fun publish(url: String) {} }
@@ -168,6 +174,23 @@ fun main() {
     check(NotificationManager.cancelled == setOf(2, 3, 4)) { "profile reset left stale events or cancelled foreground" }
     update("application", "ready", true, true)
     check(posted.count { it.first == 3 } == 1 && posted.count { it.first == 4 } == 1)
+    val delivered = posted.size
+    Mobile.invalidated = true
+    update("outage", "network_error", true, false)
+    check(posted.size == delivered) { "stale snapshot reached the OS after cancellation" }
+    Mobile.invalidated = false
+    NotificationManager.denyAlertOnce = true
+    service.poll()
+    check(posted.size == delivered + 1 && posted.last().first == 1) { "unexpected alert on transient denial" }
+    service.poll()
+    service.poll()
+    check(posted.size == delivered + 2 && posted.last().first == 2) { "unacknowledged event was lost or replayed" }
+    Mobile.state = Mobile.state + mapOf("catalogue_pending" to true)
+    update("unknown", "disabled", false, false)
+    check(posted.none { it.second.text.first().contains("списка приложений") }) { "catalogue alert after OFF" }
+    update("unknown", "ready", true, true)
+    service.poll()
+    check(posted.count { it.second.text.first().contains("списка приложений") } == 1) { "missing or repeated catalogue alert" }
     check(posted.all { (_, n) -> n.isPrivate && n.text.none { s -> markers.any { s.contains(it) } } })
     println("PASS: Android notification privacy, foreground and deduplication (JVM)")
 }

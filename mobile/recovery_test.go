@@ -6,11 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/client"
+	"github.com/jEUGENEdev/vpn/internal/model"
 	"github.com/jEUGENEdev/vpn/internal/transport"
 	tun "github.com/sagernet/sing-tun"
 )
@@ -281,4 +283,78 @@ func TestAndroidRetryBackoffAndCoalescing(t *testing.T) {
 			t.Fatal("timer overrode OFF")
 		}
 	})
+}
+
+// An obsolete selective allowlist can itself cause establish to fail.
+// Restoring the device catalogue must not depend on first restoring that TUN.
+type vanishedService struct{ oneShotService }
+
+func (p *vanishedService) InstalledApplication(string) (string, error) { return "", nil }
+func (p *vanishedService) OpenTunnel(all bool, applications string) (int64, error) {
+	if applications != "[]" || all {
+		p.opens++
+		return 0, errors.New("saved package no longer installed")
+	}
+	return p.oneShotService.OpenTunnel(all, applications)
+}
+func TestAndroidCatalogueAndNetworkCanRecoverTogether(t *testing.T) {
+	dir := t.TempDir()
+	c, err := client.New(filepath.Join(dir, "core"), &transport.Dialer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := model.ApplicationInfo{ID: strings.Repeat("a", 64), Name: "Old", Path: "example.old", Platform: "android", AndroidUID: 10003}
+	if err := c.SetInstalledApplications([]model.ApplicationInfo{app}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Action(t.Context(), "applications", map[string]any{"id": app.ID, "decision": "addresses"}); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	p := &vanishedService{}
+	p.fail = "catalogue"
+	defer p.stop(t)
+	if _, err := start(dir, p, p.start); err != nil {
+		t.Fatal(err)
+	}
+	if state := readState(t); state.Power == "" || state.Catalogue == "" || state.Tunnel {
+		t.Fatal("initial combined failure missing", state)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	state := readState(t)
+	for (!state.Tunnel || state.Power != "" || state.Catalogue != "") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		state = readState(t)
+	}
+	Stop()
+	if !state.Tunnel || state.Power != "" || state.Catalogue != "" || p.opens != 2 || p.scans != 2 {
+		t.Fatal("stale allowlist prevented recovery or the same retry opened multiple tunnels", state, p.opens, p.scans)
+	}
+}
+
+func TestAndroidControlServerRecoveryBeforePublication(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "core")
+	if err := os.WriteFile(file, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := &oneShotService{}
+	defer p.stop(t)
+	if url, err := start(dir, p, p.start); err == nil || url != "" || URL() != "" {
+		t.Fatal("published failed startup")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for URL() == "" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if URL() == "" || !readState(t).Tunnel {
+		t.Fatal("worker never published a working control server")
+	}
+	Stop()
+	if p.opens != 1 || URL() != "" {
+		t.Fatal("unexpected startup attempts", p.opens)
+	}
 }

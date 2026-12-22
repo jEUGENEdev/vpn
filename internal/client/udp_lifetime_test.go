@@ -24,8 +24,12 @@ import (
 // Inbound: send one initial packet, then push data from the peer without requests.
 func TestAuditUDPLifetime(t *testing.T) {
 	if os.Getenv("LINEVPN_LONG_UDP") != "1" {
-		t.Skip("set LINEVPN_LONG_UDP=1 for the two-minute loopback run")
+		t.Skip("set LINEVPN_LONG_UDP=1 for the two-minute loopback run per family")
 	}
+	t.Run("vpn6", func(t *testing.T) { exerciseUDPLifetime(t, "::1", "127.0.0.1") })
+	t.Run("vpn4", func(t *testing.T) { exerciseUDPLifetime(t, "127.0.0.1", "::1") })
+}
+func exerciseUDPLifetime(t *testing.T, protected, direct string) {
 	c := testTrafficClient(t)
 	localControl := func(_ string, address string, _ syscall.RawConn) error {
 		addr, err := netip.ParseAddrPort(address)
@@ -40,12 +44,12 @@ func TestAuditUDPLifetime(t *testing.T) {
 		if err := localControl(network, address, raw); err != nil {
 			return err
 		}
-		if netip.MustParseAddrPort(address).Addr().Is6() {
+		if netip.MustParseAddrPort(address).Addr() == netip.MustParseAddr(protected) {
 			return errors.New("protected traffic on direct socket")
 		}
 		return nil
 	}
-	configureHalfCloseXHTTP(t, c)
+	configureLoopbackXHTTP(t, c, protected)
 	app := testApp("a")
 	c.apps[app.ID] = model.Application{ApplicationInfo: app, Decision: "addresses"}
 	c.SetOwnerLookup(func(context.Context, string, netip.AddrPort, netip.AddrPort) (model.ApplicationInfo, error) {
@@ -72,7 +76,7 @@ func TestAuditUDPLifetime(t *testing.T) {
 		sent, received int
 	}
 	var sessions []*session
-	for _, route := range []struct{ name, host string }{{"direct", "127.0.0.1"}, {"VLESS-XHTTP-REALITY", "::1"}} {
+	for _, route := range []struct{ name, host string }{{"direct", direct}, {"VLESS-XHTTP-REALITY", protected}} {
 		for _, direction := range []string{"out", "in"} {
 			pc, err := net.ListenPacket("udp", net.JoinHostPort(route.host, "0"))
 			if err != nil {
@@ -96,7 +100,7 @@ func TestAuditUDPLifetime(t *testing.T) {
 			s.first = from
 		}
 		if s.last != nil && from.String() != s.last.String() {
-			t.Logf("%s origin saw a new peer on packet %d", s.name, s.sent)
+			t.Errorf("%s origin saw a new peer on packet %d", s.name, s.sent)
 		}
 		s.last = from
 	}
@@ -130,6 +134,13 @@ func TestAuditUDPLifetime(t *testing.T) {
 		for _, s := range sessions {
 			if rep.destination == s.dst {
 				s.received++
+				want := "late"
+				if s.incoming {
+					want = fmt.Sprint(s.received)
+				}
+				if rep.payload != want {
+					t.Errorf("%s wrong payload at packet %d", s.name, s.received)
+				}
 			}
 		}
 	}
