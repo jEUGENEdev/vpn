@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -309,12 +310,12 @@ func TestAndroidRenameDoesNotReopenTunnelOnReapply(t *testing.T) {
 
 type retryService struct {
 	idleService
+	calls   atomic.Int32
 	retried chan struct{}
 }
 
 func (p *retryService) OpenTunnel(bool, string) (int64, error) {
-	p.opens++
-	if p.opens == 2 {
+	if p.calls.Add(1) == 2 {
 		close(p.retried)
 	}
 	return 0, errors.New("temporary establish failure")

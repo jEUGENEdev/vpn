@@ -48,10 +48,13 @@ func Empty() State {
 }
 
 type Store struct {
-	DB           *bbolt.DB
-	file         os.FileInfo
-	path         string
-	mu           sync.RWMutex
+	DB   *bbolt.DB
+	file os.FileInfo
+	path string
+	mu   sync.RWMutex
+	// Writers take mu before commitMu. Backups only take commitMu, so a
+	// callback preparing the next revision cannot block the last committed one.
+	commitMu     sync.RWMutex
 	cache        State
 	raw          []byte
 	deviceByHash map[string]string
@@ -226,19 +229,27 @@ func open(path, recoveredFor string) (*Store, error) {
 func (s *Store) Ready() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed || s.writeFailed || s.DB == nil || s.DB.IsReadOnly() {
-		return false
-	}
-	if !s.sameDatabase() {
-		return false
+	return s.viewCommitted(func([]byte) error { return nil }) == nil
+}
+
+// The value passed to read is valid only for the lifetime of the transaction.
+func (s *Store) viewCommitted(read func([]byte) error) error {
+	s.commitMu.RLock()
+	defer s.commitMu.RUnlock()
+	if s.closed || s.writeFailed || s.DB == nil || s.DB.IsReadOnly() || !s.sameDatabase() {
+		return ErrStorage
 	}
 	return s.DB.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket([]byte("state"))
-		if b == nil || len(b.Get([]byte("v1"))) == 0 {
+		if b == nil {
 			return ErrStorage
 		}
-		return nil
-	}) == nil
+		raw := b.Get([]byte("v1"))
+		if len(raw) == 0 {
+			return ErrStorage
+		}
+		return read(raw)
+	})
 }
 
 func (s *Store) sameDatabase() bool {
@@ -249,6 +260,8 @@ func (s *Store) sameDatabase() bool {
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	s.closed = true
 	return s.DB.Close()
 }
@@ -317,6 +330,8 @@ func (s *Store) Update(fn func(*State) error) error {
 		s.cache.Requests = cloneRequests(next.Requests, false)
 		return nil
 	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	err = s.DB.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket([]byte("state"))
 		if b == nil || !bytes.Equal(b.Get([]byte("v1")), s.raw) {

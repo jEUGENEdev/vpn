@@ -265,13 +265,13 @@ func TestAndroidRetryBackoffAndCoalescing(t *testing.T) {
 			synctest.Wait()
 			time.Sleep(time.Duration(seconds)*time.Second - time.Millisecond)
 			synctest.Wait()
-			if p.opens != i+1 {
-				t.Fatalf("early or duplicate attempt before %ds: %d", seconds, p.opens)
+			if opens := int(p.calls.Load()); opens != i+1 {
+				t.Fatalf("early or duplicate attempt before %ds: %d", seconds, opens)
 			}
 			time.Sleep(time.Millisecond)
 			synctest.Wait()
-			if p.opens != i+2 {
-				t.Fatalf("wrong number of attempts after %ds: %d", seconds, p.opens)
+			if opens := int(p.calls.Load()); opens != i+2 {
+				t.Fatalf("wrong number of attempts after %ds: %d", seconds, opens)
 			}
 		}
 		if err := c.SetVPNEnabled(false); err != nil {
@@ -279,7 +279,7 @@ func TestAndroidRetryBackoffAndCoalescing(t *testing.T) {
 		}
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
-		if p.opens != 8 || c.VPNEnabled() {
+		if p.calls.Load() != 8 || c.VPNEnabled() {
 			t.Fatal("timer overrode OFF")
 		}
 	})

@@ -35,11 +35,26 @@ func TestRecoveryAfterRevocation(t *testing.T) {
 			return nil
 		})
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("writer stopped before callback: %v", err)
+	case <-time.After(10 * time.Second):
+		close(resume)
+		t.Fatal("writer did not reach callback")
+	}
 	key, identity := make([]byte, 32), secure.Token()
 	rand.Read(key)
 	archive := f.s.Store.DB.Path() + ".lvb"
-	err := f.s.Store.Backup(archive, key, identity)
+	saved := make(chan error, 1)
+	go func() { saved <- f.s.Store.Backup(archive, key, identity) }()
+	var err error
+	select {
+	case err = <-saved:
+	case <-time.After(10 * time.Second):
+		close(resume)
+		t.Fatal("backup blocked behind uncommitted callback")
+	}
 	close(resume)
 	if e := <-done; e != nil {
 		t.Fatal(e)

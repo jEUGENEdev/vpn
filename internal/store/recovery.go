@@ -45,17 +45,9 @@ func (s *Store) Backup(path string, key []byte, serverID string) error {
 	if err != nil {
 		return err
 	}
-	if !s.Ready() {
-		return ErrStorage
-	}
 	var raw []byte
-	err = s.DB.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket([]byte("state"))
-		if b == nil || (s.recoveredFor != "" && s.recoveredFor != serverID) {
-			return errRecovery
-		}
-		v := b.Get([]byte("v1"))
-		if len(v) == 0 || len(v) > maxSnapshot {
+	err = s.viewCommitted(func(v []byte) error {
+		if (s.recoveredFor != "" && s.recoveredFor != serverID) || len(v) > maxSnapshot {
 			return errRecovery
 		}
 		raw = bytes.Clone(v)
