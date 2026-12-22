@@ -91,42 +91,10 @@ jobs:
         working-directory: deploy/ansible
         run: ansible-playbook -i inventory.example.ini deploy.yml --syntax-check
 
-  validate-windows:
-    name: Validate native Windows deployment launcher
-    runs-on: windows-2025
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: {go-version: '1.27.5', cache: true}
-      - name: Check PowerShell and source packaging
-        shell: powershell
-        run: ./scripts/test-deploy-windows.ps1
-
-  validate-macos:
-    name: Validate macOS deployment launcher
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, macos-15-intel]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false}
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with: {python-version: '3.12'}
-      - name: Verify deployment launcher with the macOS system Bash
-        env:
-          TEST_BASH: /bin/bash
-        run: |
-          python3 scripts/test-deploy-manual.py
-          python3 scripts/test-deploy-security.py
-
   deploy:
     name: Deploy from main
-    needs: [security, validate, validate-windows, validate-macos]
+    # The server waits only for Linux checks. Launcher jobs have their own workflow and queue.
+    needs: [security, validate]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -179,10 +147,21 @@ jobs:
           chmod 600 "$RUNNER_TEMP/linevpn-ssh/known_hosts"
           cd deploy/ansible
           ansible-playbook -i inventory.github.yml deploy.yml
+          # Exercise a separate login from the same runner during the external HTTPS checks.
+          ANSIBLE_SSH_ARGS='-o ControlMaster=no -o ControlPath=none -o StrictHostKeyChecking=yes' \
+            ansible -i inventory.github.yml vpn -m ansible.builtin.raw -a true &
+          login_pid=$!
           cd ../..
+          web_status=0
           python scripts/deploy-actions.py --certificate deploy/ansible/generated/vpn1-api-cert.pem \
             --reality-sni "$(cat deploy/ansible/generated/vpn1-reality-sni.txt)" \
-            --public-admin "$(cat deploy/ansible/generated/vpn1-public-admin.txt)"
+            --public-admin "$(cat deploy/ansible/generated/vpn1-public-admin.txt)" || web_status=$?
+          if ! wait "$login_pid"; then
+            echo '::error::New SSH login failed during external HTTPS checks.'
+            exit 1
+          fi
+          if [ "$web_status" -ne 0 ]; then exit "$web_status"; fi
+          echo 'Verified a separate SSH login and HTTPS from the same runner.'
       - name: Save client bootstrap and public certificate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

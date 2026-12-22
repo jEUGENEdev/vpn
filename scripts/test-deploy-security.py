@@ -124,6 +124,36 @@ class DeploymentSecurityTest(unittest.TestCase):
             self.assertEqual((root/'known_hosts').read_text(),'')
 
     @unittest.skipUnless(Path('/dev/shm').is_dir(), 'Linux RAM staging fixture')
+    def test_missing_or_invalid_ssh_connection_stops_before_privileged_changes(self):
+        prefix = '192.0.2.1 56612 192.0.2.2 '
+        for connection in (None, '', prefix, prefix+'0', prefix+'65536', prefix+'22x',
+                           prefix+'22 23', prefix+'22\n23'):
+            with self.subTest(connection=connection), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                marker = root / 'privileged'
+                for tool in ('sudo', 'chown', 'apt-get'):
+                    path = root / tool
+                    path.write_text('#!/bin/sh\ntouch "$MARKER"\nexit 91\n')
+                    path.chmod(0o700)
+                work = Path(subprocess.check_output(['mktemp', '-d', '/dev/shm/linevpn-deploy.XXXXXXXX'],
+                                                    text=True).strip())
+                try:
+                    (work / 'input').write_text('8.8.8.8\n22022\nsynthetic-ssh-password\nsynthetic-admin-password\nfalse\n')
+                    env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], MARKER=str(marker))
+                    env.pop('SSH_CONNECTION', None)
+                    if connection is not None:
+                        env['SSH_CONNECTION'] = connection
+                    result = subprocess.run(['bash', str(ROOT / 'scripts/deploy-bootstrap.sh'), str(work)],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(marker.exists(), 'invalid SSH port reached privileged setup')
+                    self.assertIn('SSH_CONNECTION', result.stderr)
+                    self.assertFalse(work.exists())
+                    self.assertNotIn('synthetic-', result.stdout + result.stderr)
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
+
+    @unittest.skipUnless(Path('/dev/shm').is_dir(), 'Linux RAM staging fixture')
     def test_bootstrap_unlinks_before_apt_and_isolates_sudo_stdin(self):
         for mode in ('root','nopasswd','password'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -132,8 +162,9 @@ class DeploymentSecurityTest(unittest.TestCase):
                 try:
                     shutil.copy2(ROOT/'scripts/deploy-bootstrap.sh',work/'bootstrap.sh')
                     visibility = '' if mode == 'nopasswd' else 'false'
-                    (work/'input').write_text(f'8.8.8.8\n22\nsynthetic-ssh-password\nsynthetic-admin-password\n{visibility}\n')
-                    script=f"import sys; assert sys.stdin.read()=='8.8.8.8\\n22\\nsynthetic-admin-password\\n{visibility}\\n'; print('BOOTSTRAP_OK')".encode()
+                    (work/'input').write_text(f'8.8.8.8\n22022\nsynthetic-ssh-password\nsynthetic-admin-password\n{visibility}\n')
+                    local_port = 22 if mode == 'root' else 2222
+                    script=f"import sys; assert sys.stdin.read()=='8.8.8.8\\n{local_port}\\nsynthetic-admin-password\\n{visibility}\\n'; print('BOOTSTRAP_OK')".encode()
                     with tarfile.open(work/'source.tar.gz','w:gz') as tar:
                         info=tarfile.TarInfo('scripts/deploy-remote.py');info.size=len(script);tar.addfile(info,io.BytesIO(script))
                     (work/'source.sha256').write_text(hashlib.sha256((work/'source.tar.gz').read_bytes()).hexdigest()+'  source.tar.gz\n')
@@ -151,10 +182,13 @@ class DeploymentSecurityTest(unittest.TestCase):
                         fi
                         [[ "$1" == -n ]] || exit 94
                         shift
+                        unset SSH_CONNECTION
                         TEST_UID=0 exec "$@"
                     '''))
                     for tool in bin.iterdir(): tool.chmod(0o700)
                     env=dict(os.environ,PATH=str(bin)+os.pathsep+os.environ['PATH'],TEST_UID='0' if mode=='root' else '1000',TEST_MODE=mode,TEST_WORK=str(work))
+                    env['SSH_CONNECTION'] = ('192.0.2.1 56612 192.0.2.2 ' if mode == 'root'
+                                             else '2001:db8::1 56612 2001:db8::2 ') + str(local_port)
                     result=subprocess.run(['bash',str(work/'bootstrap.sh'),str(work)],env=env,capture_output=True,text=True,timeout=15)
                     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
                     self.assertIn('BOOTSTRAP_OK',result.stdout)

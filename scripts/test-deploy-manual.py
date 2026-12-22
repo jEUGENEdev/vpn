@@ -29,6 +29,7 @@ class RemoteDeploymentTest(unittest.TestCase):
                 self.assertEqual(remote.read_input(io.BytesIO(payload)), ('8.8.8.8', 2222, admin, mode))
                 inventory = remote.local_inventory('8.8.8.8', 2222, mode)
                 self.assertEqual(inventory['all']['children']['vpn']['hosts']['vpn1']['vpn_public_admin'], mode)
+                self.assertEqual(inventory['all']['children']['vpn']['hosts']['vpn1']['vpn_ssh_port'], 2222)
 
     def test_invalid_remote_input(self):
         for host,port,admin in [('127.0.0.1','22','a'*20),('8.8.8.8','0','a'*20),('8.8.8.8','22','я'*40),('8.8.8.8','22',' '+'a'*20)]:
@@ -157,12 +158,13 @@ elif cmd.startswith('bash '):
  print('LINEVPN_REALITY_SNI_B64='+base64.b64encode(b'example.org').decode())
  if os.environ['TEST_MODE']:print('LINEVPN_PUBLIC_ADMIN='+os.environ['TEST_MODE'])
  print('LINEVPN_REMOTE_OK=1')
+elif cmd=='true' and os.environ['TEST_FAIL']=='reconnect':sys.exit(255)
 ''')
             stub.chmod(0o755)
             password = "ssh' $() & {{password}}"
             admin = 'admin\" $() & {{password}}'
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
-                       VPS_HOST='8.8.8.8', VPS_USERNAME='root', VPS_PASSWORD=password, VPN_ADMIN_PASSWORD=admin,
+                       VPS_HOST='8.8.8.8', VPS_PORT='22', VPS_USERNAME='root', VPS_PASSWORD=password, VPN_ADMIN_PASSWORD=admin,
                        TEST_STATE=str(tmp), TEST_PASSWORD=password, TEST_FAIL=failure, TEST_MODE='true')
             env.pop('VPN_PUBLIC_ADMIN', None)
             env.update(overrides or {})
@@ -176,7 +178,7 @@ elif cmd.startswith('bash '):
             self.assertNotIn(admin, commands)
             if (tmp / 'input').exists():
                 mode = env.get('VPN_PUBLIC_ADMIN', '')
-                self.assertEqual((tmp / 'input').read_text(), f'8.8.8.8\n22\n{password}\n{admin}\n{mode}\n')
+                self.assertEqual((tmp / 'input').read_text(), f"8.8.8.8\n{env['VPS_PORT']}\n{password}\n{admin}\n{mode}\n")
             if (tmp / 'archive.tar.gz').exists():
                 with tarfile.open(tmp / 'archive.tar.gz') as archive:
                     names = archive.getnames()
@@ -200,6 +202,20 @@ elif cmd.startswith('bash '):
         self.assertNotIn('Admin: https://8.8.8.8:8443/', result.stdout)
         self.assertIn('https://127.0.0.1:8444/', result.stdout)
 
+    def test_new_login_uses_external_port_and_known_key(self):
+        result, calls = self.run_launcher(overrides={'VPS_PORT': '22022'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = [json.loads(line) for line in calls.splitlines()]
+        checks = [args for args in commands if args[-1] == 'true']
+        self.assertEqual(len(checks), 1)
+        check = checks[0]
+        self.assertEqual(check[check.index('-p') + 1], '22022')
+        self.assertEqual(check[check.index('-S') + 1], 'none')
+        self.assertEqual(check[-2], 'root@8.8.8.8')
+        self.assertIn('StrictHostKeyChecking=yes', check)
+        self.assertNotIn('StrictHostKeyChecking=accept-new', check)
+        self.assertTrue(any(args[-1].startswith('bash ') for args in commands[:commands.index(check)]))
+
     def test_invalid_or_mismatched_mode_never_reports_success(self):
         for mode in ('', 'yes', 'true'):
             with self.subTest(mode=mode):
@@ -208,7 +224,7 @@ elif cmd.startswith('bash '):
                 self.assertNotIn('Deployment verified:', result.stdout)
 
     def test_failed_ssh_remote_deploy_or_public_port_never_report_success(self):
-        for stage in ('ssh', 'deploy', 'port'):
+        for stage in ('ssh', 'deploy', 'port', 'reconnect'):
             with self.subTest(stage=stage):
                 result, commands = self.run_launcher(stage)
                 self.assertNotEqual(result.returncode, 0)
