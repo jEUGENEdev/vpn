@@ -93,7 +93,7 @@ except Exception as error:
         if ($file -eq 'desktop-operator.json') {
             if ($readers.Count -ne 1 -or $readers[0].IdentityReference.Value -ne $ownerSID -or
                 $readers[0].AccessControlType -ne 'Allow' -or
-                ($readers[0].FileSystemRights -band [IO.FileSystemRights]::WriteData)) {
+                ($readers[0].FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::WriteData)) {
                 throw 'Expected read-only access for the installing account'
             }
         } elseif ($readers.Count) { throw 'Private control material readable by another account' }
