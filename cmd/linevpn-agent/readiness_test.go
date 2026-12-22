@@ -53,8 +53,14 @@ func TestInstallerReadiness(t *testing.T) {
 		`{"vpn_enabled":false,"power_error":"cleanup failed"}`}
 	for _, invalid := range invalidStates {
 		body = invalid
-		if checkService(context.Background(), dir, server.URL) == nil {
+		err := checkService(context.Background(), dir, server.URL)
+		if err == nil {
 			t.Fatal("invalid status accepted")
+		}
+		if strings.Contains(invalid, "TUN failed") {
+			if message := err.Error(); !strings.Contains(message, "network_error=true") || strings.Contains(message, "TUN failed") {
+				t.Fatal("installer diagnostics must identify the failed stage without copying private errors")
+			}
 		}
 	}
 	status, body = 401, `{"vpn_enabled":false,"tunnel":false,"guard":false}`

@@ -71,11 +71,14 @@ type nativeFilter struct {
 const (
 	persistent       = 1
 	clearActionRight = 8
-	fwpUint8         = 1
-	fwpUint16        = 2
-	fwpUint32        = 3
-	fwpUint64        = 4
-	fwpByteBlob      = 12
+	// BFE may index filters during insertion. Only this lookup optimization
+	// can differ on readback. Disabled and unknown flags must still fail.
+	filterIndexed = 0x40 // FWPM_FILTER_FLAG_INDEXED
+	fwpUint8      = 1
+	fwpUint16     = 2
+	fwpUint32     = 3
+	fwpUint64     = 4
+	fwpByteBlob   = 12
 )
 
 var fwpuclnt = windows.NewLazySystemDLL("fwpuclnt.dll")
@@ -210,7 +213,7 @@ func (f *nativeFilter) matches(r wfpObject) bool {
 	defer pins.Unpin()
 	w := makeFilter(r, &pins)
 	if f.id != w.id || f.provider == nil || *f.provider != provider || f.sublayer != w.sublayer ||
-		f.flags != w.flags || f.layer != w.layer || f.action != w.action || f.count != w.count ||
+		f.flags&^filterIndexed != w.flags || f.layer != w.layer || f.action != w.action || f.count != w.count ||
 		f.weight.typ != fwpUint64 || f.weight.value == nil || *f.weight.value != r.weight ||
 		(f.count != 0 && f.conditions == nil) {
 		return false

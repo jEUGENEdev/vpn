@@ -49,14 +49,25 @@ public class VpnSmokeTest {
         String local = "127.0.0.1";
         try (Socket control = new Socket(Proxy.NO_PROXY); DatagramSocket data = new DatagramSocket()) {
             control.connect(new InetSocketAddress(local, ports.getInt("tcp")), 2000);
+            // connect() may finish while the connection is still in the listener's
+            // queue. Wait for the specific peer socket before querying its owner.
+            Bundle accepted = replies.poll(5, TimeUnit.SECONDS);
+            assertNotNull("Companion fixture did not accept the connection", accepted);
+            assertEquals("Unexpected peer socket", control.getLocalPort(), accepted.getInt("clientPort"));
+            int fixtureUid = context.getPackageManager().getPackageUid(probe.getComponent().getPackageName(), 0);
+            assertNotEquals("Companion must run under a separate UID", android.os.Process.myUid(), fixtureUid);
+            assertEquals("Unexpected companion UID", fixtureUid, accepted.getInt("uid"));
             data.connect(InetAddress.getByName(local), ports.getInt("udp"));
             // Same reverse tuple as the Go SOCKS5 handshake, before sending any bytes.
             String tcp = resolver.resolve("tcp", local, control.getPort(), local, control.getLocalPort());
             String udp = resolver.resolve("udp", local, data.getPort(), local, data.getLocalPort());
             assertFalse("Android could not identify the TCP listener's owner", tcp.isEmpty());
             assertFalse("Android could not identify the UDP relay's owner", udp.isEmpty());
-            assertEquals(signedID, new JSONObject(tcp).getString("id"));
-            assertEquals(signedID, new JSONObject(udp).getString("id"));
+            for (String owner : new String[]{tcp, udp}) {
+                JSONObject identity = new JSONObject(owner);
+                assertEquals(fixtureUid, identity.getInt("android_uid"));
+                assertEquals(signedID, identity.getString("id"));
+            }
         }
     }
 
@@ -126,10 +137,24 @@ public class VpnSmokeTest {
             } finally { data.recycle(); reply.recycle(); }
         } finally { context.unbindService(connection); }
     }
-    private void assertExcludedApplication() throws Exception {
+    private JSONObject excludedProbe() throws Exception {
         JSONObject probe = probeOtherApplication();
         assertFalse("Unapproved app sees VPN as its active network", probe.getBoolean("vpn"));
         assertFalse("Unapproved app inherits synthetic DNS", probe.getBoolean("synthetic_dns"));
+        return probe;
+    }
+    private void assertExcludedApplication(boolean justRemovedFromVpn) throws Exception {
+        JSONObject probe = excludedProbe();
+        // Android can destroy TCP sockets for a removed UID after the new
+        // network is already visible. Only that transition permits a fresh
+        // socket following a reset. Both observations must be off the VPN.
+        if (justRemovedFromVpn && !probe.has("body") && "SocketException".equals(probe.optString("error"))) {
+            Log.i("LineVpnSmoke", "UID removal reset the first excluded socket, checking a fresh connection");
+            int uid = probe.getInt("uid");
+            Thread.sleep(200);
+            probe = excludedProbe();
+            assertEquals("Excluded UID changed", uid, probe.getInt("uid"));
+        }
         assertEquals("Unapproved app lost ordinary connectivity: " + probe, PROBE_BODY, probe.optString("body"));
     }
     private void awaitVPNNetwork(ConnectivityManager connectivity, boolean enabled) throws Exception {
@@ -543,7 +568,7 @@ public class VpnSmokeTest {
         String local = Mobile.url(); int hash = local.indexOf("#token=");
         assertTrue(hash > 0);
         String base = local.substring(0,hash), token = URLDecoder.decode(local.substring(hash+7),"UTF-8");
-        assertExcludedApplication();
+        assertExcludedApplication(false);
         String otherID = null;
         org.json.JSONArray inventory = new JSONObject(Mobile.snapshot()).getJSONArray("applications");
         for (int i = 0; i < inventory.length(); i++) {
@@ -566,7 +591,7 @@ public class VpnSmokeTest {
         assertFalse("Offline trusted app leaked directly", protectedProbe.has("body"));
         assertPackageRefresh(connectivity, "selective");
         request(base+"local/applications",token,new JSONObject().put("id",otherID).put("decision","denied").toString());
-        assertExcludedApplication();
+        assertExcludedApplication(true);
         request(base+"local/traffic-mode",token,"{\"mode\":\"all\"}");
         JSONObject fullProbe = probeOtherApplication();
         assertTrue("Full mode omitted an unapproved app", fullProbe.getBoolean("vpn"));
@@ -574,7 +599,7 @@ public class VpnSmokeTest {
         assertLoopbackOwners(otherID);
         assertPackageRefresh(connectivity, "all");
         request(base+"local/traffic-mode",token,"{\"mode\":\"selective\"}");
-        assertExcludedApplication();
+        assertExcludedApplication(true);
         awaitVPNNetwork(connectivity, true);
         assertDirectProbe("Selective mode must resume forwarding on the replacement interface", connectivity);
         // Exercise rapid replacement of the OS VPN, including reuse of tunN
@@ -611,7 +636,7 @@ public class VpnSmokeTest {
         catch (IOException expected) { }
         assertTrue(new JSONObject(Mobile.snapshot()).getJSONArray("pending_protection").toString().contains("10.0.2.2"));
         // Address rules protect admitted apps; they cannot capture an excluded UID.
-        assertExcludedApplication();
+        assertExcludedApplication(false);
         try { request(PROBE_URL,null,null); fail("Offline approved address bypassed VPN"); } catch (IOException expected) { }
         Log.i("LineVpnSmoke", "DNS, direct, application trust, restoration and protected failure passed");
         for (int cycle = 0; cycle < 2; cycle++) {

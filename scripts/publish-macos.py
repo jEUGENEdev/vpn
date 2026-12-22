@@ -11,7 +11,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parent.parent
 NATIVE_STEP = 'Verify service lifecycle and network recovery on matching host architecture'
 REQUIRED_JOBS = ('security / Security checks', 'test',
-                 'macos (arm64, macos-15)', 'macos (amd64, macos-15-intel)')
+                 'macos (arm64, macos-26)', 'macos (amd64, macos-15-intel)')
 
 
 def verify_run(run, jobs, repository):

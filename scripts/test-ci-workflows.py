@@ -20,7 +20,8 @@ def workflow(name):
 class WorkflowTests(unittest.TestCase):
     def test_server_deployment_and_installer_release_have_separate_triggers(self):
         build = workflow('build.yml')
-        self.assertEqual(set(build['on']), {'workflow_dispatch', 'push'})
+        self.assertEqual(set(build['on']), {'workflow_dispatch', 'push', 'pull_request'})
+        self.assertEqual(build['on']['pull_request']['paths'], ['packaging/installer-release.txt'])
         self.assertEqual(build['on']['push'], {'branches': ['main'], 'paths': ['packaging/installer-release.txt']})
         publish = build['on']['workflow_dispatch']['inputs']['publish']
         self.assertEqual(publish['default'], 'false')
@@ -54,6 +55,7 @@ class WorkflowTests(unittest.TestCase):
         ]
         cases = [(*case, None) for case in cases] + [
             ('true', 'refs/heads/main', '0.4.1', '0.4.0-preview', True, '0.4.1'),
+            ('true', 'refs/heads/main', '0.4.1', '0.4.0-preview', True, '0.4.1\nRetry after checks'),
             ('true', 'refs/heads/main', '0.4.1', '0.4.0-preview', False, '0.4.2'),
             ('true', 'refs/heads/feature', '0.4.1', '0.4.0-preview', False, '0.4.1'),
         ]
@@ -80,6 +82,13 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(output.read_text(), f'publish={publish}\n')
                 else:
                     self.assertFalse(output.exists())
+
+    def test_native_windows_go_flags_are_single_arguments(self):
+        script = (ROOT / 'scripts/test-windows.ps1').read_text(encoding='utf-8-sig')
+        invocations = [line for line in script.splitlines() if line.strip().startswith('& $wfpTest ')]
+        self.assertEqual(len(invocations), 2)
+        for line in invocations:
+            self.assertRegex(line.strip(), r"^& \$wfpTest '-test\.run=[^']+' '-test\.v'$")
 
     def test_release_dependencies_and_credentials_stay_main_only(self):
         jobs = workflow('build.yml')['jobs']
@@ -135,7 +144,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(publish['needs'], 'security')
         self.assertIn("github.ref == 'refs/heads/main'", publish['if'])
         self.assertEqual(publish['permissions'], {'contents': 'write', 'actions': 'read'})
-        self.assertEqual(promotion['concurrency'], workflow('build.yml')['concurrency'])
+        builds = workflow('build.yml')['concurrency']
+        self.assertEqual(promotion['concurrency']['group'], builds['group'])
+        self.assertEqual(promotion['concurrency']['cancel-in-progress'], 'false')
+        self.assertEqual(builds['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}")
 
 
 if __name__ == '__main__':

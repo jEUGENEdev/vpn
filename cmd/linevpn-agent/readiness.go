@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -20,9 +21,12 @@ import (
 func waitForService(ctx context.Context, dir, address string) error {
 	var last error
 	for {
-		last = checkService(ctx, dir, address)
-		if last == nil {
+		err := checkService(ctx, dir, address)
+		if err == nil {
 			return nil
+		}
+		if ctx.Err() == nil || last == nil {
+			last = err
 		}
 		select {
 		case <-ctx.Done():
@@ -79,7 +83,10 @@ func checkService(ctx context.Context, dir, address string) error {
 		return errors.New("service readiness: status response is not valid")
 	}
 	if state.Transition || state.PowerError != "" || *state.Tunnel != *state.Enabled || *state.Guard != *state.Enabled {
-		return errors.New("service readiness: network initialization failed; inspect the service log")
+		// This error is also reported to the Windows Application log. No profile,
+		// response body or raw network error belongs in the installer diagnostics.
+		return fmt.Errorf("service readiness: network initialization failed (enabled=%t, tunnel=%t, guard=%t, transition=%t, network_error=%t)",
+			*state.Enabled, *state.Tunnel, *state.Guard, state.Transition, state.PowerError != "")
 	}
 	return nil
 }
