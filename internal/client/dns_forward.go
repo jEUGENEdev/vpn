@@ -16,6 +16,12 @@ import (
 // resolver and private router addresses use a public resolver at the VPN exit.
 // Never ask the OS resolver or retry on the direct dialer.
 func (c *Client) answerDNS(ctx context.Context, payload []byte, destination netip.Addr, tcp bool) ([]byte, error) {
+	// Port 53 is intercepted before the normal TUN destination check.
+	if IsFake(destination) {
+		if _, err := c.target(destination); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.RLock()
 	full := !c.config.Disabled && c.config.TrafficMode == TrafficAll
 	epoch := c.routeEpoch

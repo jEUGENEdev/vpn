@@ -93,7 +93,14 @@ func New(dir string, dialer *transport.Dialer) (*Client, error) {
 	if e != nil {
 		return nil, e
 	}
-	c := &Client{identity: nativeDeviceIdentity(), dir: dir, Direct: dialer, DNS: f, Events: events.New(), pending: map[string]time.Time{}, sent: map[string]time.Time{}, resolved: map[string]time.Time{}, dismissed: map[string]bool{}, active: map[io.Closer]activeFlow{}, apps: map[string]model.Application{}, observed: map[string]*observation{}, status: "setup", requests: []model.Request{}, devices: []model.Device{}}
+	// Also reject synthetic results returned by the direct resolver.
+	// Keep the caller's dialer (shared with the transport) unchanged.
+	var direct transport.Dialer
+	if dialer != nil {
+		direct = *dialer
+	}
+	direct.Deny = append(append([]netip.Prefix(nil), direct.Deny...), fakePrefixes...)
+	c := &Client{identity: nativeDeviceIdentity(), dir: dir, Direct: &direct, DNS: f, Events: events.New(), pending: map[string]time.Time{}, sent: map[string]time.Time{}, resolved: map[string]time.Time{}, dismissed: map[string]bool{}, active: map[io.Closer]activeFlow{}, apps: map[string]model.Application{}, observed: map[string]*observation{}, status: "setup", requests: []model.Request{}, devices: []model.Device{}}
 	c.dnsSlots = make(chan struct{}, 64)
 	raw, e := secure.ReadPrivateFile(filepath.Join(dir, "profile.json"))
 	if e == nil {
@@ -574,6 +581,8 @@ func (c *Client) Run(ctx context.Context) {
 }
 func (c *Client) SetTunnel(ready bool) { c.mu.Lock(); c.tunnel = ready; c.mu.Unlock() }
 func (c *Client) State() any {
+	// Read bbolt outside the lock shared with active traffic.
+	pool := c.DNS.status()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	status := c.status
@@ -596,7 +605,7 @@ func (c *Client) State() any {
 	requests := c.requestsLocked()
 	apps, pendingApps := c.applicationSnapshotLocked()
 	rules := c.effectiveRules()
-	return map[string]any{"native_app_scope": c.appScope, "traffic_mode": c.trafficModeLocked(), "policy_sync_pending": c.pendingPolicyCountLocked(), "policy_sync_error": c.policySyncError, "vpn_issues": c.vpnIssuesLocked(), "sync_pending": c.syncPending, "device": c.identity, "status": status, "vpn_enabled": !c.config.Disabled, "fail_closed": true, "protection_blocked": !c.config.Disabled && (!c.ready || c.vpnFailed || appPending || !c.tunnel || c.powerError != ""), "partial_outage": !c.config.Disabled && c.ready && c.tunnel && (c.vpnFailed || appPending), "power_transition": c.powerPending, "power_error": c.powerError, "auth_required": c.status == "auth_required" || (c.config.Profile.AccountID != "" && c.config.Profile.Token == ""), "login": c.config.Profile.Login, "tunnel": c.tunnel, "guard": c.guard, "account_id": c.config.Profile.AccountID, "device_id": c.config.Profile.DeviceID, "server": c.config.API, "rules": rules, "rule_sources": c.ruleSourcesLocked(rules), "pending_protection": c.config.Pinned, "requests": requests, "request_groups": groupRequests(requests), "applications": apps, "pending_applications": pendingApps, "app_tunnel": c.ready && c.config.Profile.AppUUID != "", "attribution_available": c.ownerLookup != nil, "devices": c.devices, "events": c.Events.List(), "last_sync": c.lastSync, "revision": c.config.Profile.Revision}
+	return map[string]any{"dns_pool": pool, "native_app_scope": c.appScope, "traffic_mode": c.trafficModeLocked(), "policy_sync_pending": c.pendingPolicyCountLocked(), "policy_sync_error": c.policySyncError, "vpn_issues": c.vpnIssuesLocked(), "sync_pending": c.syncPending, "device": c.identity, "status": status, "vpn_enabled": !c.config.Disabled, "fail_closed": true, "protection_blocked": !c.config.Disabled && (!c.ready || c.vpnFailed || appPending || !c.tunnel || c.powerError != ""), "partial_outage": !c.config.Disabled && c.ready && c.tunnel && (c.vpnFailed || appPending), "power_transition": c.powerPending, "power_error": c.powerError, "auth_required": c.status == "auth_required" || (c.config.Profile.AccountID != "" && c.config.Profile.Token == ""), "login": c.config.Profile.Login, "tunnel": c.tunnel, "guard": c.guard, "account_id": c.config.Profile.AccountID, "device_id": c.config.Profile.DeviceID, "server": c.config.API, "rules": rules, "rule_sources": c.ruleSourcesLocked(rules), "pending_protection": c.config.Pinned, "requests": requests, "request_groups": groupRequests(requests), "applications": apps, "pending_applications": pendingApps, "app_tunnel": c.ready && c.config.Profile.AppUUID != "", "attribution_available": c.ownerLookup != nil, "devices": c.devices, "events": c.Events.List(), "last_sync": c.lastSync, "revision": c.config.Profile.Revision}
 }
 func (c *Client) Action(ctx context.Context, path string, data any) (any, error) {
 	if path == "traffic-mode" {
@@ -754,6 +763,14 @@ func (c *Client) dialApplication(ctx context.Context, network, target string, po
 // A DNS request selected in full mode must not become a direct query if the
 // user changes modes before its upstream connection is opened.
 func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port uint16, app model.ApplicationInfo, requiredEpoch *uint64) (net.Conn, error) {
+	// Non-TUN callers can supply IP literals directly. Check them before
+	// observing the destination or selecting a route.
+	if ip, err := netip.ParseAddr(target); err == nil && IsFake(ip) {
+		target, err = c.target(ip)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if !validApplication(app) {
 		app = model.ApplicationInfo{}
 	}

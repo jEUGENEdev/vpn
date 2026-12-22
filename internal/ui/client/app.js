@@ -73,6 +73,17 @@ function row(title,description,buttons){const e=element('div',undefined,'list-ro
 function empty(list,text){if(!list.childElementCount)list.append(element('div',text,'empty'))}
 function renderDeviceIdentity(){const identity=state.device||{};$('device-detected').hidden=mode==='register';$('device-detected').textContent=identity.name?'Устройство: '+identity.name+' · определено автоматически':'Имя не определено. После входа выберите устройство или добавьте текущее.'}
 function renderPolicySync(){const pending=state.policy_sync_pending||0,node=$('policy-sync-status');node.hidden=pending===0;node.textContent=pending?'Ещё не сохранено в аккаунте: '+pending+'. Перед переустановкой дождитесь синхронизации. '+(state.policy_sync_error||'Решения пока сохранены только на этом устройстве.'):'';}
+function renderDNSPool(){
+  const pool=state.dns_pool,node=$('dns-pool-warning');
+  let message='';
+  if(state.vpn_enabled!==false&&pool){
+    if(pool.unavailable)message='Сведения о запасе адресов DNS недоступны.';
+    else if(pool.exhausted)message='Запас адресов DNS исчерпан. Новые домены не получат адрес. Не удаляйте базу DNS. Для расширения пула потребуется обновление приложения.';
+    else if(Number.isSafeInteger(pool.remaining)&&pool.remaining<=131069)message='Запас адресов DNS заканчивается. Осталось '+pool.remaining.toLocaleString('ru-RU')+'. Проверьте наличие обновлений приложения.';
+  }
+  node.hidden=!message;
+  if(node.textContent!==message)node.textContent=message;
+}
 function resetDeviceChoice(){$('device-choice-label').hidden=true;$('device-choice-hint').hidden=true;$('device-choice').required=false;$('device-choice').replaceChildren()}
 function chooseDevice(devices){const field=$('device-choice');field.replaceChildren(new Option('Выберите устройство',''));for(const d of devices||[])field.add(new Option(d.name+' · '+d.platform,d.id));field.add(new Option('Добавить текущее устройство','new'));field.required=true;$('device-choice-label').hidden=false;$('device-choice-hint').hidden=false;field.focus()}
 function render(){renderDeviceIdentity();const bound=!!state.account_id,reauth=state.status==='auth_required'||state.auth_required,logged=bound&&!reauth;$('tab-register').disabled=bound;$('tab-pair').disabled=bound;$('bootstrap').disabled=false;$('import-profile').disabled=false;renderPower();renderTrafficMode();$('auth-hint').textContent=reauth?'Срок доступа истёк или доступ отозван. Войдите в тот же аккаунт по актуальному ключу. При отзыве профиля сначала импортируйте новый.':mode==='register'?'Выберите имя. Сервер выдаст ключ, а администратор одобрит заявку.':'Вставьте ключ доступа. Имя аккаунта появится после входа.';if(reauth&&mode!=='login')authMode('login');$('setup').hidden=logged;$('dashboard').hidden=!logged;document.querySelectorAll('[data-view]').forEach(b=>b.disabled=!logged);if(!logged)return;const rules=state.rules||[],requests=requestGroups(),devices=state.devices||[];$('account-chip').textContent=state.login||'Аккаунт · '+state.account_id.slice(0,6);$('approved-count').textContent=rules.length;$('pending-count').textContent=requests.length;$('request-count').textContent=requests.length;$('device-count').textContent=devices.filter(d=>!d.revoked&&Date.parse(d.expires)>Date.now()).length;
@@ -93,7 +104,7 @@ $('address-route-description').textContent=off?'Правила сохранен�
 $('route-summary').textContent=off?'VPN ВЫКЛЮЧЕН':state.traffic_mode==='all'?'ВЕСЬ ТРАФИК':'ВЫБОРОЧНО';
 $('other-route-description').textContent=off?'Все адреса идут напрямую.':state.traffic_mode==='all'?'Также через VPN. При сбое — блокировка без прямого обхода.':'Напрямую, кроме доверенных приложений: они всегда используют VPN.';
 $('other-route-tag').textContent=off?'Напрямую':state.traffic_mode==='all'?'Только VPN':'По правилам';
-renderPolicySync();renderTraffic();renderStableRules();renderStableDevices();
+renderPolicySync();renderDNSPool();renderTraffic();renderStableRules();renderStableDevices();
 renderActivity();
 for(const e of state.events||[]){if(Number(e.id)<=Number(lastEvent||0))continue;if(window.linevpn)window.linevpn.notify(e);lastEvent=e.id}}
 async function update(){const sequence=++updateSequence;try{const fresh=await api('state');if(sequence!==updateSequence)return;state=fresh;render()}catch(e){if(powerBusy||state.power_transition)return;$('vpn-toggle').disabled=true;$('traffic-mode').disabled=true;$('status-badge').dataset.status='warning';$('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';$('hero-description').textContent='Состояние службы неизвестно. Не отключайте системную защиту: дождитесь перезапуска службы или явно выключите VPN.'}}
