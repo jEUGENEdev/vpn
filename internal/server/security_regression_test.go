@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -181,23 +182,23 @@ func TestMaintenanceRetriesLatestStateAndStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		up, attempts := false, 0
-		s.TransportReady = func() bool { return up }
+		var up atomic.Bool
+		var attempts atomic.Int32
+		s.TransportReady = up.Load
 		s.Apply = func(st store.State) error {
-			attempts++
-			if attempts <= 2 {
+			if attempts.Add(1) <= 2 {
 				return errors.New("temporary failure")
 			}
 			if len(st.Devices) != 0 {
 				t.Error("retry restored revoked credentials")
 			}
-			up = true
+			up.Store(true)
 			return nil
 		}
 		go s.RunMaintenance(ctx)
 		synctest.Wait()
 		checkVPNProbes(t, s, false)
-		if attempts != 1 {
+		if attempts.Load() != 1 {
 			t.Fatal("stopped transport was not detected")
 		}
 		// Commit a revocation while the first failed configuration awaits retry.
@@ -211,7 +212,7 @@ func TestMaintenanceRetriesLatestStateAndStops(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
-		if attempts != 2 {
+		if attempts.Load() != 2 {
 			t.Fatal("retry loop ignored the delay")
 		}
 		time.Sleep(time.Second)
@@ -219,15 +220,15 @@ func TestMaintenanceRetriesLatestStateAndStops(t *testing.T) {
 		checkVPNProbes(t, s, true)
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		if attempts != 3 {
+		if attempts.Load() != 3 {
 			t.Fatal("healthy transport was reapplied")
 		}
 		cancel()
 		synctest.Wait()
-		up = false
+		up.Store(false)
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		if attempts != 3 {
+		if attempts.Load() != 3 {
 			t.Fatal("worker retried after cancellation")
 		}
 	})
