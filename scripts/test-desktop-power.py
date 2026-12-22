@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real native off/on and restart regression; disposable CI hosts only."""
+import http.client
 import ipaddress
 import json
 import os
@@ -51,18 +52,23 @@ def ready(enabled):
     while time.monotonic() < deadline:
         try:
             state = api()
-        except (OSError, ValueError):
+            details = owner_state(data) if mac else None
+        except (OSError, ValueError, RuntimeError):
             time.sleep(.25)
             continue
-        assert not state.get("power_error"), state.get("power_error")
-        if not state.get("power_transition") and state["vpn_enabled"] == enabled:
+        # A failed startup can be retried by the next worker. Keep the
+        # original deadline and require all views to confirm the final mode.
+        views = (state, details) if mac else (state,)
+        if time.monotonic() >= deadline:
+            break
+        if all(not view["power_error"] and not view["power_transition"]
+               and view["vpn_enabled"] is enabled for view in views):
             assert state["tunnel"] == enabled and state["guard"] == enabled, "Inconsistent tunnel/guard status"
             if not mac and not enabled and os.environ.get("LINEVPN_NATIVE_RECOVERY_TEST") == "1":
                 probe = pathlib.Path(os.environ["RUNNER_TEMP"]) / "linevpn-wfp.test.exe"
                 subprocess.run([str(probe), "-test.run=^TestNativeWFPState$"], check=True,
                                env={**os.environ, "LINEVPN_WFP_EXPECT": "removed"})
             if mac:
-                details = owner_state(data)
                 assert details["dns_available"] is enabled and details["attribution_available"] is enabled
             return
         time.sleep(.25)
@@ -112,10 +118,15 @@ for cycle in range(2):
     ready(True)
     tunnel_dns_works()
     # The calling platform test pinned this IP without a configured server.
+    # Do not follow redirects or treat an HTTP error status as a blocked socket.
+    probe = http.client.HTTPConnection("1.1.1.1", timeout=4)
     try:
-        opener.open("http://1.1.1.1/cdn-cgi/trace", timeout=4)
+        probe.request("GET", "/cdn-cgi/trace")
+        response = probe.getresponse()
     except OSError:
         pass
     else:
-        raise AssertionError("Protected address bypassed offline VPN")
+        raise AssertionError(f"Protected address returned HTTP {response.status} with VPN offline")
+    finally:
+        probe.close()
 print("PASS: full off/on, restored DNS, off survives restart, offline enable blocks protected access")

@@ -20,8 +20,6 @@ android {
     }
     buildTypes {
         getByName("release") { isMinifyEnabled = false; if (signingPath != null) signingConfig = signingConfigs.getByName("release") }
-        // Distributable previews and instrumentation must share the persistent key.
-        getByName("debug") { if (signingPath != null) signingConfig = signingConfigs.getByName("release") }
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }

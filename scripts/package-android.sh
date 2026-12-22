@@ -10,6 +10,7 @@ case "$vpn_variant" in debug) vpn_task=assembleDebug;; release) vpn_task=assembl
 if [[ "${LINEVPN_ANDROID_TEST_ONLY:-0}" == 1 ]]; then
   [[ "$vpn_variant" == debug ]] || { echo 'Test-only builds must use debug' >&2; exit 1; }
 else
+  [[ "$vpn_variant" == release ]] || { echo 'Debug APKs require LINEVPN_ANDROID_TEST_ONLY=1' >&2; exit 1; }
   python3 scripts/verify_android_update.py
 fi
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.0.13004108"

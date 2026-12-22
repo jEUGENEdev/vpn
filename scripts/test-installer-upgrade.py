@@ -181,7 +181,7 @@ class AndroidTests(unittest.TestCase):
     def test_apk_identity_version_and_signer(self):
         good = ("Signer #1 certificate SHA-256 digest: " + 'a' * 64,
                 f"package: name='dev.linevpn.app' versionCode='{android_code(product_version())}' versionName='{product_version()}'")
-        cases = [good, (good[0].replace('a' * 64, 'b' * 64), good[1]),
+        cases = [good, (good[0], good[1] + '\napplication-debuggable\n'), (good[0].replace('a' * 64, 'b' * 64), good[1]),
                  (good[0], good[1].replace('dev.linevpn.app', 'dev.linevpn.other')),
                  (good[0], good[1].replace(str(android_code(product_version())), '2'))]
         for index, output in enumerate(cases):
