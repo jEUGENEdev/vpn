@@ -80,6 +80,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		if err := waitForService(ctx, *dir, "https://127.0.0.1:17891"); err != nil {
+			reportInstallerError(err)
 			log.Fatal(err)
 		}
 		return

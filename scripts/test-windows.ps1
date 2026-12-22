@@ -36,7 +36,27 @@ Assert-WfpState removed
 & $wfpTest '-test.run=^(TestLegacyUninstallCleanup|TestWFP.*)$' '-test.v'
 if ($LASTEXITCODE -ne 0) { throw "Legacy WFP migration failed" }
 try {
-    $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"')) -Wait -PassThru
+    $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"')) -PassThru
+    # Observe the disposable service before a failed MSI rolls it back.
+    # Do not publish the operator status, certificate, tokens or local paths.
+    if (-not $install.WaitForExit(15000)) {
+        $service = Get-Service LineVPN -ErrorAction SilentlyContinue
+        Write-Output "MSI startup service state: $($service.Status)"
+        @'
+import os, pathlib, sys
+sys.path.insert(0, 'scripts')
+from desktop_control_fixture import owner_state
+try:
+    state = owner_state(pathlib.Path(os.environ['PROGRAMDATA']) / 'LineVPN')
+    problem = state.get('power_error') or ''
+    prefixes = {'системная защита': 'bootstrap', 'TUN': 'tun', 'фильтр TUN': 'filter', 'DNS': 'dns'}
+    stage = prefixes.get(problem.partition(':')[0], 'other' if problem else 'none')
+    print('MSI network failure stage:', stage)
+except Exception as error:
+    print('MSI private status unavailable:', type(error).__name__)
+'@ | python -
+        $install.WaitForExit()
+    }
     if ($install.ExitCode -notin @(0, 3010)) { throw "MSI installation failed: $($install.ExitCode)" }
     Write-Output 'MSI installed; waiting for local service'
     Assert-WfpState active
