@@ -64,27 +64,35 @@ subprocess.run(['/Applications/Сеть.app/Contents/MacOS/LineVPN', '--backgrou
 assert report.read_text().startswith('PASS:'), 'Packaged Electron did not load the client UI'
 PYGUI
 dig +short +time=2 +tries=1 @172.29.255.2 example.com A | grep -Eq '^198\.(18|19)\.'
-curl --noproxy '*' -s --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
+check_blocked() {
+  local code
+  # A 4xx or 5xx still proves that the protected destination replied.
+  if code="$(curl -q --noproxy '*' -s --output /dev/null --write-out '%{http_code}' --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace)" || [[ "$code" != 000 ]]; then
+    echo "Expected no HTTP response to protected connection" >&2
+    exit 1
+  fi
+}
+curl -q --noproxy '*' -s --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
 # The privileged lookup helper must still identify curl after the agent drops UID.
 python3 scripts/desktop_control_fixture.py state > build/macos-state.json
 vpn_curl_app="$(python3 -c 'import json; s=json.load(open("build/macos-state.json")); assert not any(r["target"]=="1.1.1.1" for r in s["requests"]); print(next(a["id"] for a in s["applications"] if a["name"]=="curl"))')"
 python3 scripts/desktop_control_fixture.py applications "{\"id\":\"$vpn_curl_app\",\"decision\":\"trusted\"}" > /dev/null
-if curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace; then echo "Protected connection escaped VPN" >&2; exit 1; fi
+check_blocked
 python3 scripts/test-macos-helpers.py
 python3 scripts/desktop_control_fixture.py applications "{\"id\":\"$vpn_curl_app\",\"decision\":\"addresses\"}" > /dev/null
 python3 scripts/desktop_control_fixture.py rules '{"target":"1.1.1.1","action":"approve","revision":0}' > /dev/null || true
 python3 scripts/desktop_control_fixture.py state > build/macos-state.json
 python3 -c 'import json; assert "1.1.1.1" in json.load(open("build/macos-state.json"))["pending_protection"]'
-if curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace; then echo "Protected connection escaped VPN" >&2; exit 1; fi
+check_blocked
 python3 scripts/test-desktop-power.py
 # Abrupt worker death must retain the firewall, including existing PF states.
 sudo /usr/bin/pkill -KILL -u _linevpn -f "$vpn_worker"
 sleep 2
-if curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace; then echo "Protected connection escaped VPN" >&2; exit 1; fi
+check_blocked
 sudo /bin/bash packaging/macos/stop-service.sh
 vpn_dns_keys="$(printf 'list State:/Network/Service/dev.linevpn.*/DNS\n' | /usr/sbin/scutil)"
 if [[ "$vpn_dns_keys" == *'subKey'* ]]; then echo 'Temporary DNS survived service stop' >&2; exit 1; fi
-if curl --noproxy '*' -fsS --output /dev/null --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace; then echo "Protected connection escaped VPN" >&2; exit 1; fi
+check_blocked
 sudo launchctl bootstrap system /Library/LaunchDaemons/dev.linevpn.agent.plist
 /usr/bin/open -g /Applications/Сеть.app --args --background
 sudo env GITHUB_ACTIONS=true python3 scripts/test-desktop-clean-install.py build/macos-tested.pkg "$(/usr/bin/id -u)"

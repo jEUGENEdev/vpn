@@ -38,13 +38,17 @@ def check_keystore():
         raise ValueError("Android signing certificate differs from the pinned identity")
 
 
-def inspect_apk(apk):
+def inspect_apk(apk, *, previous=False):
     build_tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
     signed = subprocess.check_output([str(build_tools / "apksigner"), "verify", "--print-certs", str(apk)], text=True)
     certificates = re.findall(r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]+)", signed)
     if len(certificates) != 1 or not re.fullmatch(r"[0-9a-fA-F]{64}", certificates[0]):
         raise ValueError("Expected one verified APK signing certificate")
     badging = subprocess.check_output([str(build_tools / "aapt"), "dump", "badging", str(apk)], text=True)
+    # Older preview APKs used the debug variant with the same permanent key.
+    # Accept them as upgrade sources only.
+    if not previous and re.search(r"^application-debuggable\b", badging, re.M):
+        raise ValueError("Android release APK must not be debuggable")
     package = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", badging, re.M)
     if not package:
         raise ValueError("APK identity/version cannot be read")
@@ -57,7 +61,7 @@ def check_apk(apk, previous=None):
     if info != expected:
         raise ValueError("APK signer or identity/version does not match this release")
     if previous:
-        old = inspect_apk(previous)
+        old = inspect_apk(previous, previous=True)
         if old[0] != info[0] or old[3] != info[3] or int(old[1]) > int(info[1]):
             raise ValueError("APK cannot update the previous package/signature/version")
 

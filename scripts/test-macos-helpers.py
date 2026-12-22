@@ -41,9 +41,18 @@ def blocked():
     assert probe.returncode != 0 and probe.stdout == b"000", "Trusted curl bypassed VPN"
 
 
-def trusted_curl(snapshot):
-    app, = [a for a in snapshot["applications"] if a["name"] == "curl" and a["decision"] == "trusted"]
-    return app
+# Keep the original identity across workers. The new worker can have a policy
+# without any observations, so a saved decision alone cannot prove attribution.
+curl_id, = [app["id"] for app in owner_state(data)["applications"]
+            if app.get("name") == "curl" and app.get("decision") == "trusted"]
+
+
+def curl_seen(snapshot):
+    for app in snapshot.get("applications") or []:
+        if app.get("id") == curl_id:
+            assert app.get("decision") == "trusted", "Trusted curl policy changed"
+            return app.get("last_seen")
+    return None
 
 
 def wait_restarted(previous):
@@ -59,9 +68,16 @@ def wait_restarted(previous):
             if (not snapshot["power_error"] and not snapshot["power_transition"]
                     and all(snapshot[k] for k in ("vpn_enabled", "guard", "tunnel",
                                                   "attribution_available", "dns_available"))):
-                return trusted_curl(snapshot)
+                before = curl_seen(snapshot)
+                blocked()
+                try:
+                    after = curl_seen(owner_state(data))
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if after and after != before and workers() == current and time.monotonic() < deadline:
+                    return
         time.sleep(.25)
-    raise AssertionError("launchd did not restore the network worker")
+    raise AssertionError("No healthy replacement worker with fresh curl attribution")
 
 
 for child, signal in [(owner, "STOP"), (owner, "KILL"), ("/usr/sbin/scutil", "KILL")]:
@@ -69,7 +85,7 @@ for child, signal in [(owner, "STOP"), (owner, "KILL"), ("/usr/sbin/scutil", "KI
     pid, = pids("0", child, worker)  # exclude short-lived scutil reads after setuid
     try:
         subprocess.run(["sudo", "-n", "/bin/kill", "-" + signal, str(pid)], check=True)
-        before = wait_restarted(worker)  # first curl forces an owner read timeout on STOP
+        wait_restarted(worker)  # first curl forces an owner read timeout on STOP
     finally:
         # A stopped root helper cannot read EOF until resumed. It may now be orphaned.
         if signal == "STOP" and pid in pids("0", owner):
@@ -80,7 +96,5 @@ for child, signal in [(owner, "STOP"), (owner, "KILL"), ("/usr/sbin/scutil", "KI
     assert addresses and all(ipaddress.ip_address(a[4][0]) in ipaddress.ip_network("198.18.0.0/15")
                              for a in addresses), "System resolver missed tunnel DNS"
     blocked()
-    after = trusted_curl(owner_state(data))
-    assert after["id"] == before["id"] and after["last_seen"] != before["last_seen"], "No fresh attribution"
 
 print("PASS: owner timeout, owner loss and scutil exit recovered under launchd")
