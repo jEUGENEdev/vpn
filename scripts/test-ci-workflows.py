@@ -52,7 +52,12 @@ class WorkflowTests(unittest.TestCase):
             ('true', 'refs/heads/feature', '0.4.1', '0.4.0-preview', False),
             ('true', 'refs/heads/main', '0.4.1', '0.4.0-preview', True),
         ]
-        for publish, ref, current, previous, success in cases:
+        cases = [(*case, None) for case in cases] + [
+            ('true', 'refs/heads/main', '0.4.1', '0.4.0-preview', True, '0.4.1'),
+            ('true', 'refs/heads/main', '0.4.1', '0.4.0-preview', False, '0.4.2'),
+            ('true', 'refs/heads/feature', '0.4.1', '0.4.0-preview', False, '0.4.1'),
+        ]
+        for publish, ref, current, previous, success, marker in cases:
             with self.subTest(publish=publish, ref=ref, current=current), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 (root / 'scripts').mkdir()
@@ -62,8 +67,12 @@ class WorkflowTests(unittest.TestCase):
                 (root / 'apps/desktop/package.json').write_text(json.dumps({'version': current}))
                 (root / 'apps/desktop/package-lock.json').write_text(json.dumps({'version': current, 'packages': {'': {'version': current}}}))
                 (root / 'installers/current/manifest.json').write_text(json.dumps({'version': previous}))
+                if marker is not None:
+                    (root / 'packaging').mkdir()
+                    (root / 'packaging/installer-release.txt').write_text(marker + '\n')
                 output = root / 'output'
-                env = dict(os.environ, PUBLISH_REQUESTED=publish, GITHUB_REF=ref, GITHUB_OUTPUT=str(output))
+                env = dict(os.environ, PUBLISH_REQUESTED=publish, GITHUB_REF=ref, GITHUB_OUTPUT=str(output),
+                           GITHUB_EVENT_NAME='push' if marker is not None else 'workflow_dispatch')
                 result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step['run']], cwd=root,
                                         env=env, text=True, capture_output=True, timeout=15)
                 self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)

@@ -309,4 +309,11 @@ jobs:
           if git diff --cached --quiet; then echo 'Missing installer changes' >&2; exit 1; fi
           git commit -m 'build: update current preview installers [skip ci]'
           git push origin "HEAD:$TARGET_BRANCH"
-          gh release edit "$tag" --draft=false --prerelease --target "$SOURCE_COMMIT"
+          for delay in 0 5 15; do
+            sleep "$delay"
+            gh release edit "$tag" --draft=false --prerelease --target "$SOURCE_COMMIT" || continue
+            gh release view "$tag" --json isDraft,assets,url \
+              --jq 'select(.isDraft == false and (.assets | length) == 6) | .url' | grep -F "/releases/tag/$tag" && exit 0
+          done
+          echo 'Could not confirm publication of the verified release' >&2
+          exit 1
