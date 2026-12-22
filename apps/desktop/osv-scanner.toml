@@ -1,0 +1,6 @@
+# Owner: jEUGENEdev. Reassess by 2027-01-21 or on any plist change.
+# scripts/check-security.sh verifies the reviewed npm artifact before scanning.
+[[IgnoredVulns]]
+id = "GHSA-rwwr-mcmf-whxp"
+effectiveUntil = 2027-01-21
+reason = "The desktop build uses the XML-only plist 3.1.0. The affected parseBinary implementation first shipped in 5.0.0 (TooTallNate/plist.js 592f243). See docs/security-quality.md."

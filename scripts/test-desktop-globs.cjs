@@ -37,6 +37,20 @@ for (const name of ['notarize.cjs', 'node_modules/picomatch/index.js', 'assets/p
 }
 console.log('PASS: bounded glob compilation and Electron payload filtering');
 
+test('macOS packaging uses the reviewed XML-only plist API', async () => {
+  const plist = builderRequire('plist');
+  assert.equal(plist.parseBinary, undefined);
+  const {parsePlistFile} = desktopRequire('app-builder-lib/out/util/plist');
+  const agent = await parsePlistFile(path.join(root, 'packaging/macos/dev.linevpn.agent.plist'));
+  assert.equal(agent.Label, 'dev.linevpn.agent');
+  assert.deepEqual(plist.parse(plist.build(agent)), agent);
+  // @electron/universal imports the default export, unlike app-builder-lib.
+  const {pathToFileURL} = require('node:url');
+  const universalRequire = createRequire(builderRequire.resolve('@electron/universal'));
+  const {default: universalPlist} = await import(pathToFileURL(universalRequire.resolve('plist')).href);
+  assert.equal(universalPlist, plist);
+});
+
 // The renderer must actually ship with the app: it no longer loads code from
 // the service's loopback port. Exercise the builder's real cross-directory copy.
 test('copy and archive the desktop renderer', async () => {

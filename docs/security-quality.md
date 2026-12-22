@@ -73,6 +73,21 @@ Gitleaks в общем прогоне сканирует текущее дере
 проверяют отдельно в полном клоне командой
 `gitleaks git . --redact --config .gitleaks.toml --log-opts="--all"`.
 
+### Проверка plist в сборке desktop
+
+22 декабря 2026 года проверена единственная копия `plist@3.1.0` в
+`apps/desktop/package-lock.json`. [GHSA-rwwr-mcmf-whxp](https://github.com/advisories/GHSA-rwwr-mcmf-whxp)
+относится к двоичному парсеру, который [появился в 5.0.0](https://github.com/TooTallNate/plist.js/commit/592f243).
+Версия 3.1.0 разбирает только XML через DOMParser. Принудительная замена на
+5.0.1 ломает импорт по умолчанию в `@electron/universal@3.0.6`.
+
+Исключение OSV действует только для этого предупреждения в каталоге desktop
+до 21 января 2027 года. Ответственный за пересмотр — jEUGENEdev.
+Перед сканированием `scripts/check-security.sh` проверяет число копий,
+версию, источник, признак dev и SHA-512. При смене пакета удалите исключение
+и связанную проверку после повторного анализа. Тест desktop проверяет импорт
+и чтение XML-файла службы через настоящий сборщик.
+
 ## CI
 
 `checks.yml` запускает проверки кода на push/PR и вызывает reusable `security.yml`.
