@@ -144,7 +144,13 @@ type Dialer struct {
 
 func (d *Dialer) DestIpAddress() xnet.IP { return nil }
 func (d *Dialer) Dial(ctx context.Context, _ xnet.Address, dest xnet.Destination, _ *internet.SocketConfig) (net.Conn, error) {
-	return d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	conn, err := d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
+	if err == nil {
+		if stream, ok := ctx.Value(liveSessionKey{}).(*liveSession); ok {
+			return stream.attach(conn)
+		}
+	}
+	return conn, err
 }
 
 // DialWhile rechecks a direct flow's authorization for each new DNS and

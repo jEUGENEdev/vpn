@@ -4,7 +4,7 @@
 
 **[Скачать Сеть 0.4.3-preview для Android, Windows и macOS](https://github.com/jEUGENEdev/vpn/releases/tag/v0.4.3-preview).** Полный комплект, контрольные суммы и порядок чистой установки — в [каталоге установщиков](installers/current/).
 
-- [Сборка 0.4.3 и результаты проверок](https://github.com/jEUGENEdev/vpn/actions/runs/51186477708)
+- [Сборки установщиков и результаты проверок](https://github.com/jEUGENEdev/vpn/actions/workflows/build.yml)
 - [Обновление приложения и ограничения preview](docs/installer-upgrade.md)
 - [Установка сервера: SH, BAT и Ansible](docs/deployment.md)
 - [Подключение клиента и аккаунта](docs/client.md)
