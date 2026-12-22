@@ -165,6 +165,9 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 			t.Fatalf("UDP datagram size %d: got %d bytes: %v", size, n, e)
 		}
 	}
+	if !udpTimer.Stop() {
+		t.Fatal("initial UDP exchange exceeded its deadline")
+	}
 	// Enrolling another device used to close both streams on the first one.
 	original := server.instance
 	st.Devices["second"] = store.Device{Device: model.Device{ID: "second", AccountID: "a", Expires: time.Now().Add(time.Hour)}, Secret: secure.UUID()}

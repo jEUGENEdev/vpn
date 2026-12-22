@@ -25,7 +25,7 @@ type DeviceIdentity struct {
 func (c *Client) forgetAccessLocked() error {
 	c.ready = false
 	c.routeEpoch++
-	c.resetDiagnosticsLocked()
+	c.resetPrimaryDiagnosticsLocked()
 	c.status = "auth_required"
 	c.Events.Revoked(time.Now())
 	c.config.Profile.Token = ""

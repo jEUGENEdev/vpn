@@ -14,12 +14,20 @@ const maxDiagnostics = 1000
 // Caller holds c.mu. The pending/sent/resolved maps are discovery reports.
 // User choices and their delivery queues live in Config, apps and dismissed.
 func (c *Client) resetDiagnosticsLocked() {
+	clear(c.vpnFailures)
+	c.vpnFailed = false
+	c.resetPrimaryDiagnosticsLocked()
+}
+
+// Revoking the primary device does not retire the separate provider or
+// confirm that its failed endpoints have recovered. Logout and re-login
+// still clear both providers, as does a change of profile.
+func (c *Client) resetPrimaryDiagnosticsLocked() {
 	clear(c.observed)
 	clear(c.pending)
 	clear(c.sent)
 	clear(c.resolved)
-	clear(c.vpnFailures)
-	c.vpnFailed = false
+	c.clearPrimaryFailuresLocked()
 	c.requests = nil
 	for id, app := range c.apps {
 		c.apps[id] = app.Policy()

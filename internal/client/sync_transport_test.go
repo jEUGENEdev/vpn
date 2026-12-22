@@ -58,7 +58,14 @@ func TestSyncAppliesTransportChangesWithoutPolicyRevision(t *testing.T) {
 				}
 				direct, peer := net.Pipe()
 				t.Cleanup(func() { peer.Close() })
-				c.active[direct] = activeFlow{Target: "direct.example.org", Route: policy.Direct}
+				// The unrelated direct stream has a known, untrusted owner.
+				// With a trusted app in scope a missing owner must instead be blocked.
+				ordinary := testApp("b")
+				c.apps[ordinary.ID] = model.Application{ApplicationInfo: ordinary, Decision: "addresses", SyncConfirmed: true}
+				c.active[direct] = activeFlow{Target: "direct.example.org", AppID: ordinary.ID, Route: policy.Direct}
+				unknown, unknownPeer := net.Pipe()
+				t.Cleanup(func() { unknownPeer.Close() })
+				c.active[unknown] = activeFlow{Target: "direct.example.org", Route: policy.Direct}
 				change(&p)
 				response := p
 				response.Token = "" // Sync does not reissue the device token.
@@ -91,6 +98,9 @@ func TestSyncAppliesTransportChangesWithoutPolicyRevision(t *testing.T) {
 				}
 				if _, ok := c.active[direct]; !ok {
 					t.Fatal("refresh closed an unrelated direct connection")
+				}
+				if _, ok := c.active[unknown]; ok != disabled {
+					t.Fatal("unidentified stream followed the wrong policy after refresh")
 				}
 				epoch := c.routeEpoch
 				if err := c.Sync(context.Background()); err != nil || c.routeEpoch != epoch {

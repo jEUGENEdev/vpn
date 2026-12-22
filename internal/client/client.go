@@ -168,6 +168,7 @@ func (c *Client) Close() {
 		return
 	}
 	c.closed = true
+	c.routeEpoch++
 	c.resetDiagnosticsLocked()
 	c.status = "stopped"
 	secondary := c.secondary
@@ -291,6 +292,7 @@ func (c *Client) SetBootstrap(uri string) error {
 		return e
 	}
 	if api != c.config.API || pin != c.config.Pin {
+		c.routeEpoch++
 		c.resetDiagnosticsLocked()
 	}
 	c.config = next

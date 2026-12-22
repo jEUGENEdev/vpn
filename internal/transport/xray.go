@@ -80,6 +80,7 @@ func (r *Runtime) Apply(config obj) error {
 		return e
 	}
 	if e = v.Start(); e != nil {
+		sessions.retireAll()
 		cancel()
 		v.Close()
 		return e
@@ -98,6 +99,7 @@ func (r *Runtime) Close() error {
 
 func (r *Runtime) closeLocked() error {
 	r.config = nil
+	r.sessions.retireAll()
 	r.sessions = nil
 	if r.cancel != nil {
 		r.cancel()

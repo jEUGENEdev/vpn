@@ -23,12 +23,29 @@ import (
 // Serialize admission with policy replacement, never with forwarding.
 type sessionDispatcher struct {
 	routing.Dispatcher
+	closed bool
 	mu     sync.Mutex
 	users  proxy.UserManager
 	active map[string]map[*liveSession]struct{}
 }
 
 type liveSession struct{ cancel context.CancelFunc }
+
+// A failed update must also reject late work already waiting in the mux
+// layer. Never wait for a dispatch goroutine while holding the admission lock.
+func (d *sessionDispatcher) retireAll() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	for _, streams := range d.active {
+		for stream := range streams {
+			stream.cancel()
+		}
+	}
+}
 
 func (d *sessionDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *xtransport.Link) error {
 	in := session.InboundFromContext(ctx)
@@ -39,7 +56,7 @@ func (d *sessionDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 	d.mu.Lock()
 	// Remove + add creates a new MemoryUser, even when only the rules
 	// changed. A request authenticated before the cutover cannot enter late.
-	if ctx.Err() != nil || email == "" || d.users.GetUser(ctx, email) != in.User {
+	if d.closed || ctx.Err() != nil || email == "" || d.users.GetUser(ctx, email) != in.User {
 		d.mu.Unlock()
 		return errors.New("retired server identity")
 	}

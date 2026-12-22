@@ -279,4 +279,20 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 	if err := server.Apply(obj{"inbounds": "invalid"}); err == nil || server.instance != nil {
 		t.Fatal("failed update retained the previous server")
 	}
+	for i, conn := range flows[:4] {
+		timer := time.AfterFunc(4*time.Second, func() { conn.Close() })
+		_, writeErr := conn.Write([]byte("!"))
+		if writeErr == nil {
+			if n, _ := conn.Read(make([]byte, 8)); n != 0 {
+				t.Errorf("failed update left accepted flow %d usable", i)
+			}
+		}
+		if !timer.Stop() {
+			t.Errorf("accepted flow %d did not terminate on failed update", i)
+		}
+	}
+	if deniedHits.Load() != 0 {
+		t.Fatal("data reached a target after the failed update")
+	}
+
 }

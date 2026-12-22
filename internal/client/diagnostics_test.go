@@ -284,9 +284,17 @@ func TestDiagnosticsAccountBoundary(t *testing.T) {
 		c.resolved["cleared.example"] = now
 		c.Events.DirectUnavailable(now, "private.example", app)
 	}
-	check := func() {
+	check := func(revoked bool) {
 		t.Helper()
-		if len(c.pending)+len(c.sent)+len(c.resolved)+len(c.requests)+len(c.observed)+len(c.Events.List()) != 0 || c.apps[app.ID].Target != "" {
+		events := c.Events.List()
+		if revoked {
+			if len(events) != 1 || events[0].Kind != "revoked" || events[0].Target != "" || events[0].Source != nil || strings.Contains(events[0].Message, "private.example") {
+				t.Fatal("expected only a non-identifying revocation notice")
+			}
+		} else if len(events) != 0 {
+			t.Fatal("diagnostics survived sign-in")
+		}
+		if len(c.pending)+len(c.sent)+len(c.resolved)+len(c.requests)+len(c.observed) != 0 || c.apps[app.ID].Target != "" {
 			t.Error("cross-session network history")
 		}
 		if c.pendingPolicyCountLocked() != 2 || c.apps[app.ID].Decision != "denied" || !c.apps[app.ID].SyncPending || !policy.Approved(c.config.Pinned, "queued.example") {
@@ -302,12 +310,12 @@ func TestDiagnosticsAccountBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check()
+	check(true)
 	seed()
 	if _, err := c.Auth(ctx, "login", map[string]any{"access_key": "lnv_" + strings.Repeat("a", 43)}); err != nil {
 		t.Fatal(err)
 	}
-	check()
+	check(false)
 	if err := c.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
