@@ -3,12 +3,13 @@ package store
 import (
 	"errors"
 	"github.com/jEUGENEdev/vpn/internal/model"
+	"go.etcd.io/bbolt"
 	"path/filepath"
 	"testing"
 )
 
 func TestViewsAndFailedUpdatesNeverChangeCommittedState(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	st, err := Initialize(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +47,7 @@ func TestNullCollectionsNormalize(t *testing.T) {
 
 func TestFailedCommitKeepsCacheAndTokenIndex(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
-	st, err := Open(path)
+	st, err := Initialize(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,5 +79,38 @@ func TestFailedCommitKeepsCacheAndTokenIndex(t *testing.T) {
 	defer reopened.Close()
 	if _, _, ok, err := reopened.LookupDevice("old"); err != nil || !ok {
 		t.Fatal("durable token/index lost on reopen")
+	}
+}
+
+func TestReadinessRequiresLiveDatabase(t *testing.T) {
+	st, err := Initialize(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if !st.Ready() {
+		t.Fatal("an initialized empty database must be ready")
+	}
+	if err := st.DB.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket([]byte("state")).Delete([]byte("v1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st.Ready() {
+		t.Fatal("missing durable state hidden by cache")
+	}
+	if err := st.DB.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket([]byte("state")).Put([]byte("v1"), st.raw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Ready() {
+		t.Fatal("database did not recover")
+	}
+	if err := st.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st.Ready() {
+		t.Fatal("closed underlying database hidden by cache")
 	}
 }

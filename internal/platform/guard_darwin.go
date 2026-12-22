@@ -16,22 +16,36 @@ func Guard(name string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("нужна установленная фоновая служба")
 	}
-	if name != "" && !strings.HasPrefix(name, "utun") {
-		return errors.New("invalid interface")
-	}
-	hook, e := exec.Command("/sbin/pfctl", "-sr").Output()
-	if e != nil || !strings.Contains(string(hook), `anchor "linevpn"`) {
-		if b, err := exec.Command("/sbin/pfctl", "-f", "/etc/pf.conf").CombinedOutput(); err != nil {
-			return fmt.Errorf("PF config: %s: %w", b, err)
-		}
-	}
-	hook, e = exec.Command("/sbin/pfctl", "-sr").Output()
-	if e != nil || !strings.Contains(string(hook), `anchor "linevpn"`) {
-		return errors.New("Не найдено правило защиты приложения «Сеть»; переустановите клиент")
-	}
 	rules, e := guardRules(name)
 	if e != nil {
 		return e
+	}
+	hook, e := exec.Command("/sbin/pfctl", "-sr").Output()
+	if e != nil {
+		return errors.New("Не удалось проверить правила PF")
+	}
+	update, e := pfHookUpdate(string(hook))
+	if e != nil {
+		return e
+	}
+	if update != "" {
+		if name != "" {
+			return errors.New("PF hook lost during startup")
+		}
+		// Limit bootstrap to the filter rules, without loading unrelated NAT,
+		// redirection rules or anchor contents from disk.
+		load := exec.Command("/sbin/pfctl", "-R", "-f", "-")
+		load.Stdin = strings.NewReader(update)
+		if e = load.Run(); e != nil {
+			return fmt.Errorf("PF hook: %w", e)
+		}
+		hook, e = exec.Command("/sbin/pfctl", "-sr").Output()
+		if e != nil {
+			return errors.New("Не удалось проверить правила PF")
+		}
+		if update, e = pfHookUpdate(string(hook)); e != nil || update != "" {
+			return errors.New("PF hook unavailable")
+		}
 	}
 	cmd := exec.Command("/sbin/pfctl", "-a", "linevpn", "-f", "-")
 	cmd.Stdin = strings.NewReader(rules)
@@ -48,6 +62,8 @@ func Guard(name string) error {
 	if e != nil || !strings.Contains(string(info), "Status: Enabled") {
 		return errors.New("PF is not enabled")
 	}
+	// This affects every provider. An existing anchor cannot prove that
+	// floating states predating protection are gone. See macos-network-recovery.md.
 	if name == "" {
 		if e := exec.Command("/sbin/pfctl", "-F", "states").Run(); e != nil {
 			return e

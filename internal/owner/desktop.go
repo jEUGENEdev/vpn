@@ -21,6 +21,9 @@ type process struct {
 	PID        int
 	Name, Path string
 }
+
+func (p process) valid() bool { return p.PID > 0 && filepath.IsAbs(p.Path) }
+
 type processLookup func(context.Context, string, netip.AddrPort, netip.AddrPort) (process, error)
 type cachedIdentity struct {
 	info model.ApplicationInfo
@@ -40,6 +43,16 @@ func NewDesktop() (*Desktop, error) {
 	}
 	return &Desktop{lookup: lookup, closer: closer, cache: map[string]cachedIdentity{}}, nil
 }
+
+// Done closes when the privileged resolver exits or its pipe becomes unusable.
+// In-process lookups have no child to supervise.
+func (d *Desktop) Done() <-chan struct{} {
+	if h, ok := d.closer.(interface{ Done() <-chan struct{} }); ok {
+		return h.Done()
+	}
+	return nil
+}
+
 func (d *Desktop) Close() error {
 	if d.closer != nil {
 		return d.closer.Close()
@@ -51,7 +64,7 @@ func (d *Desktop) Lookup(ctx context.Context, network string, source, dest netip
 		return model.ApplicationInfo{}, errors.New("invalid connection tuple")
 	}
 	p, err := d.lookup(ctx, network, source, dest)
-	if err != nil || p.PID <= 0 || !filepath.IsAbs(p.Path) {
+	if err != nil || !p.valid() {
 		return model.ApplicationInfo{}, errors.New("connection owner unavailable")
 	}
 	path, stat, err := executableFile(p.Path)

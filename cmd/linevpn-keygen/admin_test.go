@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/jEUGENEdev/vpn/internal/secure"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestPublicAdminConfigurationPreservesServerIdentity(t *testing.T) {
@@ -58,4 +62,50 @@ func TestPublicAdminConfigurationRejectsInvalidInputWithoutWriting(t *testing.T)
 			t.Fatal("invalid configuration was modified", err)
 		}
 	}
+}
+
+func TestEnsureAdminPasswordFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "admin-password")
+	password := secure.Token()
+	apply := func(input string, wantChange, wantError bool) {
+		t.Helper()
+		changed, err := ensureAdminPassword(path, input)
+		if changed != wantChange || (err != nil) != wantError {
+			t.Fatalf("unexpected result: changed=%v err=%v", changed, err)
+		}
+	}
+	write := func(data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unchanged := func(want []byte) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("administrator credential was modified")
+		}
+	}
+
+	apply("", false, true)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("missing password created a credential")
+	}
+	corrupt := []byte("$2b$broken" + password)
+	write(corrupt)
+	apply("", false, true)
+	unchanged(corrupt)
+	apply(password, true, false)
+	hash, err := os.ReadFile(path)
+	if err != nil || bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil {
+		t.Fatal("explicit password did not repair the credential")
+	}
+	withNewline := append(hash, '\r', '\n')
+	write(withNewline)
+	apply(password, false, false)
+	apply("", false, false)
+	apply(password+"\n", false, true)
+	unchanged(withNewline)
 }

@@ -11,7 +11,8 @@ import time
 import urllib.request
 
 from desktop_control_fixture import (
-    pinned_call, public_certificate, public_opener, request as approve, state as public_state,
+    operator_session, owner_state, pinned_call, public_certificate, public_opener,
+    request as approve, state as public_state,
 )
 
 assert os.environ.get("GITHUB_ACTIONS") == "true", "Use an isolated CI machine"
@@ -23,10 +24,9 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # Exercise the installed operator ACL and the real pinned service as the
 # initiating user. A nonexistent ticket checks authorization without a dialog.
-operator_dir = pathlib.Path("/Library/Application Support/LineVPN") if mac else data
-operator = json.loads((operator_dir / "desktop-operator.json").read_bytes())["token"]
+operator = operator_session(data)
 certificate = public_certificate(data)
-for bearer, expected in ((token, 403), (operator, 409)):
+for bearer, expected in ((token, 403), (operator["status_token"], 403), (operator["token"], 409)):
     pinned_call(certificate, "https://127.0.0.1:17891/local/control/confirm", bearer,
                 {"id": "missing", "receipt": "missing"}, expected=expected)
 
@@ -37,7 +37,7 @@ settings_grant = approve(data, token, 'settings-session', {})['token']
 
 def api(body=None):
     if body is None:
-        return public_state(data, token)
+        return public_state(data, (data / "ui-token").read_text().strip())
     req = urllib.request.Request(
         'https://127.0.0.1:17891/local/control/settings/vpn',
         data=json.dumps(body).encode(),
@@ -56,7 +56,14 @@ def ready(enabled):
             continue
         assert not state.get("power_error"), state.get("power_error")
         if not state.get("power_transition") and state["vpn_enabled"] == enabled:
-            assert state["tunnel"] == enabled and state["guard"] == enabled, state
+            assert state["tunnel"] == enabled and state["guard"] == enabled, "Inconsistent tunnel/guard status"
+            if not mac and not enabled and os.environ.get("LINEVPN_NATIVE_RECOVERY_TEST") == "1":
+                probe = pathlib.Path(os.environ["RUNNER_TEMP"]) / "linevpn-wfp.test.exe"
+                subprocess.run([str(probe), "-test.run=^TestNativeWFPState$"], check=True,
+                               env={**os.environ, "LINEVPN_WFP_EXPECT": "removed"})
+            if mac:
+                details = owner_state(data)
+                assert details["dns_available"] is enabled and details["attribution_available"] is enabled
             return
         time.sleep(.25)
     raise AssertionError("Native power transition did not finish")
@@ -84,6 +91,9 @@ for cycle in range(2):
     ready(False)
     direct_works()
     if cycle == 0:
+        pinned_call(public_certificate(data), "https://127.0.0.1:17891/local/state",
+                    operator["status_token"], expected=401)
+        assert owner_state(data)["vpn_enabled"] is False
         # Stopping an explicitly disabled service must leave ordinary internet.
         if mac:
             # bootout returns before launchd has finished reaping the job.

@@ -6,6 +6,7 @@ const id='a'.repeat(43),receipt='b'.repeat(43);
  for(const platform of ['darwin','win32']){
   await testSettingsSession(platform);
   await testInstallerDelegation(platform);
+  await testOwnerStatus(platform);
  }
  for(const [platform,system,selected,agent] of [
   ['darwin','darwin','/Applications/Тест.app','/Library/Application Support/LineVPN/set-agent'],
@@ -32,12 +33,38 @@ const id='a'.repeat(43),receipt='b'.repeat(43);
  assert.match(exe,/WindowsPowerShell/);assert.match(args.at(-1),/-Verb RunAs/);assert.match(args.at(-1),/Сеть''s/);
  assert.throws(()=>elevationCommand('darwin','',"'invalid",''),/Неверное/);
  let currentToken='first';
- const rotating=createControl({token:()=>currentToken,fetchImpl:async(_url,opts)=>({ok:true,json:async()=>opts.headers.Authorization})});
- assert.equal(await rotating('state'),'Bearer first');
- currentToken='second';assert.equal(await rotating('state'),'Bearer second','stale status token after service restart');
+ const rotating=createControl({token:()=>currentToken,fetchImpl:async(_url,opts)=>({ok:true,json:async()=>({current:opts.headers.Authorization})})});
+ assert.equal((await rotating('state')).current,'Bearer first');
+ currentToken='second';assert.equal((await rotating('state')).current,'Bearer second','stale status token after service restart');
  await testPinnedStatusChannel();
  console.log('PASS: delegated Windows and macOS users manage settings and accounts without elevation; administrative fallback requires consent');
 })().catch(e=>{console.error(e);process.exitCode=1});
+
+async function testOwnerStatus(platform) {
+ let owner=null, reads=0;
+ const api=createControl({platform,token:()=>'shared',statusToken:()=>owner,
+  operatorToken:()=>assert.fail('polling used consent token'),
+  execute:()=>assert.fail('polling requested elevation'),
+  fetchImpl:async(url,opts)=>{
+   assert.equal(new URL(url).pathname,'/local/state');
+   assert.equal(opts.method,'GET');reads++;
+   const auth=opts.headers.Authorization;
+   if(auth==='Bearer obsolete')return {ok:false,status:401,json:async()=>({error:'unauthorized'})};
+   if(auth==='Bearer shared')return {ok:true,json:async()=>({vpn_enabled:true})};
+   assert.ok(auth==='Bearer '+owner);
+   return {ok:true,json:async()=>({login:'fixture',events:[{source:{name:'fixture'}}]})};
+  }});
+ assert.deepEqual(await api('state'),{vpn_enabled:true,limited:true});
+ owner='first-owner';
+ assert.equal((await api('state')).login,'fixture');
+ owner='obsolete';
+ assert.deepEqual(await api('state'),{vpn_enabled:true,limited:true});
+ owner='next-owner';
+ assert.equal((await api('state')).events[0].source.name,'fixture');
+ owner=null;
+ assert.deepEqual(await api('state'),{vpn_enabled:true,limited:true});
+ assert.equal(reads,6);
+}
 
 async function testInstallerDelegation(platform) {
  const grant='s'.repeat(96), operator='o'.repeat(43), approvals=[];
@@ -47,6 +74,7 @@ async function testInstallerDelegation(platform) {
   execute:async()=>{throw Error('unexpected administrator prompt')},
   fetchImpl:async(url,opts)=>{
    switch(new URL(url).pathname){
+    case '/local/state':return response({vpn_enabled:true});
     case '/local/control/request':
      action=JSON.parse(opts.body).action;
      if(action==='logout')assert.deepEqual(JSON.parse(opts.body).data,{confirm:true});
@@ -65,7 +93,7 @@ async function testInstallerDelegation(platform) {
   }});
  await api('rules',{action:'approve',target:'example.com'});await api('dismiss',{target:'example.net'});
  await api('login',{access_key:'test-only'});
- await api('secondary-vpn',{remove:true,confirm:true});
+ assert.deepEqual(await api('secondary-vpn',{remove:true,confirm:true}),{vpn_enabled:true,limited:true});
  assert.deepEqual(await api('logout',{confirm:true}),{saved:true});
  await api('dismiss',{target:'example.org'});
  denied=true;await assert.rejects(()=>api('revoke',{id:'other'}),/Отменено/);
@@ -80,7 +108,7 @@ async function testInstallerDelegation(platform) {
 }
 
 async function testSettingsSession(platform) {
- const staged=[], changes=[], commands=[];
+ const staged=[], changes=[], commands=[], readiness=[];
  const grant='s'.repeat(96), selected={id:'a'.repeat(64),path:'/Applications/Test.app/Contents/MacOS/Test',name:'Test',platform:'darwin'};
  let cancelled=false, picked=null, enabled=true, stateReads=0, failStateOnce=false, denyGrant=false;
  const response=(body,status=200)=>({ok:status>=200&&status<300,status,json:async()=>body});
@@ -89,6 +117,7 @@ async function testSettingsSession(platform) {
   if(path==='/local/state'){
    assert.equal(auth,'Bearer read-only');stateReads++;
    if(failStateOnce){failStateOnce=false;throw Error('restarting')}
+   if(readiness.length)return response({vpn_enabled:enabled,fail_closed:true,...readiness.shift()});
    return response({vpn_enabled:enabled});
   }
   if(path==='/local/control/request'){
@@ -123,13 +152,18 @@ async function testSettingsSession(platform) {
  assert.deepEqual(await api('applications',{id:'app',decision:'trusted'}),{saved:true});
  await api('rules',{action:'approve',target:'example.com'});
  await api('dismiss',{target:'example.net'});
- assert.deepEqual(await api('vpn',{enabled:false,confirm:true}),{vpn_enabled:false});
+ assert.deepEqual(await api('vpn',{enabled:false,confirm:true}),{vpn_enabled:false,limited:true});
  await api('traffic-mode',{mode:'selective'});
  picked=selected;assert.deepEqual(await api('pick-application'),selected);
  assert.equal(commands.length,2,'a setting or service power cycle repeated OS approval');
  assert.deepEqual(staged,['settings-session','settings-session']);
  assert.deepEqual(changes.map(item=>item.action),['applications','rules','dismiss','vpn','traffic-mode','applications/add']);
  assert.ok(stateReads>=3,'did not wait through service restart');
+ readiness.push({tunnel:true,guard:false},{tunnel:false,guard:true},{tunnel:true,guard:true});
+ const retried=await api('vpn',{enabled:true,retry:true});
+ assert.ok(retried.guard&&retried.tunnel,'saved intent does not confirm the actual network');
+ assert.deepEqual(changes.slice(6),[{action:'vpn',data:{enabled:true,retry:true}}]);
+ assert.equal(commands.length,2,'retry ignored the live settings grant');
  await assert.rejects(()=>api('applications/add',selected),/Неверная команда/);
  await assert.rejects(()=>api('pick-application',selected),/Неверная команда/);
  await assert.rejects(()=>api('../vpn',{}),/Неверная команда/);

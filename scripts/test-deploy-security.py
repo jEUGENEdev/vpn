@@ -131,8 +131,9 @@ class DeploymentSecurityTest(unittest.TestCase):
                 work=Path(subprocess.check_output(['mktemp','-d','/dev/shm/linevpn-deploy.XXXXXXXX'],text=True).strip())
                 try:
                     shutil.copy2(ROOT/'scripts/deploy-bootstrap.sh',work/'bootstrap.sh')
-                    (work/'input').write_text('8.8.8.8\n22\nsynthetic-ssh-password\nsynthetic-admin-password\n')
-                    script=b"import sys,os; data=sys.stdin.read(); assert data=='8.8.8.8\\n22\\nsynthetic-admin-password\\n',repr(data); print('BOOTSTRAP_OK')"
+                    visibility = '' if mode == 'nopasswd' else 'false'
+                    (work/'input').write_text(f'8.8.8.8\n22\nsynthetic-ssh-password\nsynthetic-admin-password\n{visibility}\n')
+                    script=f"import sys; assert sys.stdin.read()=='8.8.8.8\\n22\\nsynthetic-admin-password\\n{visibility}\\n'; print('BOOTSTRAP_OK')".encode()
                     with tarfile.open(work/'source.tar.gz','w:gz') as tar:
                         info=tarfile.TarInfo('scripts/deploy-remote.py');info.size=len(script);tar.addfile(info,io.BytesIO(script))
                     (work/'source.sha256').write_text(hashlib.sha256((work/'source.tar.gz').read_bytes()).hexdigest()+'  source.tar.gz\n')

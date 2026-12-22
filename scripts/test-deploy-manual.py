@@ -21,14 +21,42 @@ spec.loader.exec_module(remote)
 
 
 class RemoteDeploymentTest(unittest.TestCase):
-    def test_three_values_roundtrip_from_pipe(self):
+    def test_admin_mode_roundtrip_from_pipe_to_inventory(self):
         admin = "Admin'$(){{literal}}\u2028password"
-        self.assertEqual(remote.read_input(io.BytesIO(('8.8.8.8\n2222\n' + admin + '\n').encode())), ('8.8.8.8',2222,admin))
+        for mode in ('', 'true', 'false'):
+            with self.subTest(mode=mode):
+                payload = f'8.8.8.8\n2222\n{admin}\n{mode}\n'.encode()
+                self.assertEqual(remote.read_input(io.BytesIO(payload)), ('8.8.8.8', 2222, admin, mode))
+                inventory = remote.local_inventory('8.8.8.8', 2222, mode)
+                self.assertEqual(inventory['all']['children']['vpn']['hosts']['vpn1']['vpn_public_admin'], mode)
 
     def test_invalid_remote_input(self):
         for host,port,admin in [('127.0.0.1','22','a'*20),('8.8.8.8','0','a'*20),('8.8.8.8','22','я'*40),('8.8.8.8','22',' '+'a'*20)]:
             with self.subTest(host=host), self.assertRaises(ValueError):
-                remote.read_input(io.BytesIO(f'{host}\n{port}\n{admin}\n'.encode()))
+                remote.read_input(io.BytesIO(f'{host}\n{port}\n{admin}\nfalse\n'.encode()))
+        for suffix in ('', '1\n', 'TRUE\n', 'false\ntrue\n'):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                remote.read_input(io.BytesIO(f'8.8.8.8\n22\n{"a"*20}\n{suffix}'.encode()))
+
+    def test_verifier_uses_persisted_boolean_and_checks_explicit_choice(self):
+        for fields, requested, expected in (({}, '', False), ({'public_admin': True}, '', True),
+                                           ({'public_admin': False}, 'false', False),
+                                           ({'public_admin': True}, 'false', None),
+                                           ({'public_admin': 'false'}, '', None)):
+            cfg = json.dumps({'transport': {'sni': 'example.org'}, **fields})
+            with self.subTest(fields=fields, requested=requested), \
+                 mock.patch.object(Path, 'read_text', return_value=cfg), \
+                 mock.patch.object(remote.importlib.util, 'spec_from_file_location'), \
+                 mock.patch.object(remote.importlib.util, 'module_from_spec') as actions:
+                verify = actions.return_value.verify
+                if expected is None:
+                    with self.assertRaises(ValueError):
+                        remote.verify_server('8.8.8.8', 'trusted.pem', requested)
+                    verify.assert_not_called()
+                else:
+                    self.assertEqual(remote.verify_server('8.8.8.8', 'trusted.pem', requested),
+                                     ('example.org', expected))
+                    verify.assert_called_once_with('8.8.8.8', 'trusted.pem', 'example.org', public_admin=expected)
 
     def test_prebuilt_binary_checksums_reject_corruption_and_links(self):
         for failure in ('checksum','symlink',None):
@@ -75,7 +103,7 @@ class RemoteDeploymentTest(unittest.TestCase):
                 with mock.patch.object(remote, 'ROOT', root), mock.patch.object(remote, 'TOOLS', root / 'tools'), \
                      mock.patch.object(remote, 'verify_binaries', side_effect=RuntimeError('binary checksum failed') if failure == 'binaries' else None), mock.patch.object(remote,'prepare_tools'), \
                      mock.patch.object(remote, 'run', side_effect=fake_run), \
-                     mock.patch.object(remote, 'verify_server', return_value='example.org', side_effect=RuntimeError('health failed') if failure == 'health' else None) as verify, \
+                     mock.patch.object(remote, 'verify_server', return_value=('example.org', False), side_effect=RuntimeError('health failed') if failure == 'health' else None) as verify, \
                      contextlib.redirect_stdout(output):
                     if failure:
                         with self.assertRaises(RuntimeError):
@@ -84,6 +112,7 @@ class RemoteDeploymentTest(unittest.TestCase):
                         remote.deploy('8.8.8.8', 22, password)
                 self.assertNotIn(password, output.getvalue())
                 self.assertEqual('LINEVPN_REMOTE_OK=1' in output.getvalue(), failure is None)
+                self.assertEqual('LINEVPN_PUBLIC_ADMIN=false' in output.getvalue(), failure is None)
                 if failure in ('binaries', 'ansible'):
                     verify.assert_not_called()
 
@@ -126,6 +155,7 @@ elif cmd.startswith('bash '):
  print('LINEVPN_PROFILE_B64='+base64.b64encode(b'linevpn://8.8.8.8:8443?pin=test\\n').decode())
  print('LINEVPN_CERT_B64='+base64.b64encode(b'certificate').decode())
  print('LINEVPN_REALITY_SNI_B64='+base64.b64encode(b'example.org').decode())
+ if os.environ['TEST_MODE']:print('LINEVPN_PUBLIC_ADMIN='+os.environ['TEST_MODE'])
  print('LINEVPN_REMOTE_OK=1')
 ''')
             stub.chmod(0o755)
@@ -133,9 +163,10 @@ elif cmd.startswith('bash '):
             admin = 'admin\" $() & {{password}}'
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                        VPS_HOST='8.8.8.8', VPS_USERNAME='root', VPS_PASSWORD=password, VPN_ADMIN_PASSWORD=admin,
-                       TEST_STATE=str(tmp), TEST_PASSWORD=password, TEST_FAIL=failure)
+                       TEST_STATE=str(tmp), TEST_PASSWORD=password, TEST_FAIL=failure, TEST_MODE='true')
+            env.pop('VPN_PUBLIC_ADMIN', None)
             env.update(overrides or {})
-            code = 'source ./deploy.sh; prepare_source() { tar -czf "$linevpn_tmp/source.tar.gz" -C "$linevpn_root" -T "$linevpn_root/deploy/source-files.txt"; }; verify_public() { [[ ${2:-} == example.org ]] || return 99; return ' + ('1' if failure == 'port' else '0') + '; }; main'
+            code = 'source ./deploy.sh; prepare_source() { tar -czf "$linevpn_tmp/source.tar.gz" -C "$linevpn_root" -T "$linevpn_root/deploy/source-files.txt"; }; verify_public() { [[ ${2:-} == example.org && ${3:-} == "$TEST_MODE" ]] || return 99; return ' + ('1' if failure == 'port' else '0') + '; }; main'
             result = subprocess.run([BASH, '-c', code], cwd=root, env=env, capture_output=True, text=True, timeout=45)
             combined = result.stdout + result.stderr
             self.assertNotIn(password, combined)
@@ -144,7 +175,8 @@ elif cmd.startswith('bash '):
             self.assertNotIn(password, commands)
             self.assertNotIn(admin, commands)
             if (tmp / 'input').exists():
-                self.assertEqual((tmp / 'input').read_text(), f'8.8.8.8\n22\n{password}\n{admin}\n')
+                mode = env.get('VPN_PUBLIC_ADMIN', '')
+                self.assertEqual((tmp / 'input').read_text(), f'8.8.8.8\n22\n{password}\n{admin}\n{mode}\n')
             if (tmp / 'archive.tar.gz').exists():
                 with tarfile.open(tmp / 'archive.tar.gz') as archive:
                     names = archive.getnames()
@@ -162,6 +194,19 @@ elif cmd.startswith('bash '):
         self.assertIn('PubkeyAuthentication=yes', commands)
         self.assertNotIn('LINEVPN_SSH_PASSWORD', commands)
 
+    def test_local_mode_never_advertises_public_login(self):
+        result, _ = self.run_launcher(overrides={'VPN_PUBLIC_ADMIN': 'false', 'TEST_MODE': 'false'})
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn('Admin: https://8.8.8.8:8443/', result.stdout)
+        self.assertIn('https://127.0.0.1:8444/', result.stdout)
+
+    def test_invalid_or_mismatched_mode_never_reports_success(self):
+        for mode in ('', 'yes', 'true'):
+            with self.subTest(mode=mode):
+                result, _ = self.run_launcher(overrides={'VPN_PUBLIC_ADMIN': 'false', 'TEST_MODE': mode})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('Deployment verified:', result.stdout)
+
     def test_failed_ssh_remote_deploy_or_public_port_never_report_success(self):
         for stage in ('ssh', 'deploy', 'port'):
             with self.subTest(stage=stage):
@@ -173,7 +218,7 @@ elif cmd.startswith('bash '):
 
     def test_invalid_inputs_stop_before_ssh(self):
         for overrides in ({'VPS_HOST': '8.8.8.8;whoami'}, {'VPS_USERNAME': '-oProxyCommand=id'},
-                          {'VPS_PORT': '0'}, {'VPN_ADMIN_PASSWORD': 'я' * 40}, {'VPS_PASSWORD': 'a\nb'}):
+                          {'VPN_PUBLIC_ADMIN': 'TRUE'}, {'VPS_PORT': '0'}, {'VPN_ADMIN_PASSWORD': 'я' * 40}, {'VPS_PASSWORD': 'a\nb'}):
             with self.subTest(overrides=overrides):
                 result, commands = self.run_launcher(overrides=overrides)
                 self.assertNotEqual(result.returncode, 0)

@@ -30,6 +30,17 @@ func TestCompanionGatewayIsBoundToOneOwnerAndEndpoint(t *testing.T) {
 	if c.routeFlowLocked(key) != policy.CompanionGateway {
 		t.Fatal("companion cannot reach its gateway")
 	}
+	lost := make(chan struct{})
+	close(lost)
+	c.SetDesktopHealth(make(chan struct{}), lost)
+	if c.routeFlowLocked(key) != policy.Block {
+		t.Fatal("companion allowed during DNS loss")
+	}
+	c.SetDesktopHealth(lost, make(chan struct{}))
+	if c.routeFlowLocked(key) != policy.Block {
+		t.Fatal("companion allowed during owner loss")
+	}
+	c.SetDesktopHealth(nil, nil)
 	var attempts int
 	c.Direct.Control = func(network, address string, _ syscall.RawConn) error {
 		attempts++

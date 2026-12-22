@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/jEUGENEdev/vpn/internal/policy"
@@ -24,8 +25,9 @@ type DeviceIdentity struct {
 func (c *Client) forgetAccessLocked() error {
 	c.ready = false
 	c.routeEpoch++
-	c.clearPrimaryFailuresLocked()
+	c.resetDiagnosticsLocked()
 	c.status = "auth_required"
+	c.Events.Revoked(time.Now())
 	c.config.Profile.Token = ""
 	c.config.Profile.UUID = ""
 	c.config.Profile.AppUUID = ""

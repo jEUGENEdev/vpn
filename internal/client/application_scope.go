@@ -4,7 +4,6 @@ import (
 	"errors"
 	"maps"
 	"reflect"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -19,14 +18,28 @@ type ApplicationScopeController interface {
 	ApplyApplicationScope(all bool, apps []model.ApplicationInfo) error
 }
 
+// Use the same identity for inventory comparisons and the mobile TUN cache.
+// A label is UI data. A different signer or UID changes the captured source.
+func scopeIdentity(app model.Application, installed map[string]bool) model.ApplicationInfo {
+	if app.Decision != "trusted" && app.Decision != "addresses" {
+		return model.ApplicationInfo{}
+	}
+	return installedIdentity(app, installed)
+}
+
+func installedIdentity(app model.Application, installed map[string]bool) model.ApplicationInfo {
+	if installed != nil && !installed[app.ID] {
+		return model.ApplicationInfo{}
+	}
+	app.Name = ""
+	return app.ApplicationInfo
+}
+
 func applicationScope(mode string, apps map[string]model.Application, installed map[string]bool) (bool, []model.ApplicationInfo) {
 	selected := []model.ApplicationInfo{}
 	for _, app := range apps {
-		if installed != nil && !installed[app.ID] {
-			continue
-		}
-		if app.Decision == "trusted" || app.Decision == "addresses" {
-			selected = append(selected, app.ApplicationInfo)
+		if info := scopeIdentity(app, installed); info.ID != "" {
+			selected = append(selected, info)
 		}
 	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].ID < selected[j].ID })
@@ -56,7 +69,28 @@ func (c *Client) NetworkScopeChanged() {
 func (c *Client) prepareApplicationScope(mode string, apps map[string]model.Application) error {
 	c.mu.RLock()
 	installed := c.appInventory
+	// A stale catalogue cannot prove a new grant. Allow revocations and
+	// existing grants, but verify promotions against the current signer/UID.
+	var verify []model.ApplicationInfo
+	if c.catalogueError != "" {
+		for id, app := range apps {
+			old := c.apps[id].Decision
+			if old != "trusted" && (app.Decision == "trusted" || app.Decision == "addresses" && old != "addresses") {
+				verify = append(verify, app.ApplicationInfo)
+			}
+		}
+	}
 	c.mu.RUnlock()
+	for _, app := range verify {
+		resolver, ok := c.power.(installedPackageResolver)
+		if !ok {
+			return errors.New("каталог приложений Android недоступен")
+		}
+		actual, err := resolver.InstalledPackage(app.Path)
+		if err != nil || actual.ID != app.ID || actual.Path != app.Path || actual.Platform != "android" || actual.AndroidUID != app.AndroidUID {
+			return errors.New("Android не подтвердил приложение")
+		}
+	}
 	return c.prepareInstalledScope(mode, apps, installed)
 }
 
@@ -112,9 +146,18 @@ type installedPackageResolver interface {
 
 // A package broadcast and a manual selection can race. Take the snapshot and
 // verify omissions under the same change lock used to publish the catalogue.
-func (c *Client) RefreshAndroidApplications(scan func() ([]model.ApplicationInfo, error), resolve func(string) (model.ApplicationInfo, error)) error {
+func (c *Client) RefreshAndroidApplications(scan func() ([]model.ApplicationInfo, error), resolve func(string) (model.ApplicationInfo, error)) (result error) {
 	c.change.Lock()
 	defer c.change.Unlock()
+	// An inventory failure must not disable transport sync or change routes.
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.catalogueError = ""
+		if result != nil {
+			c.catalogueError = result.Error()
+		}
+	}()
 	apps, err := scan()
 	if err != nil {
 		return err
@@ -132,6 +175,9 @@ func (c *Client) RefreshAndroidApplications(scan func() ([]model.ApplicationInfo
 	}
 	c.mu.RUnlock()
 	for name := range missing {
+		if resolve == nil {
+			return errors.New("Android не подтвердил отсутствие приложения")
+		}
 		info, err := resolve(name)
 		if err != nil {
 			return err
@@ -164,6 +210,7 @@ func (c *Client) addAndroidPackage(name string) (model.Application, error) {
 	if info.Platform != "android" || info.Path != name || !validApplication(info) {
 		return model.Application{}, errors.New("Android не подтвердил приложение")
 	}
+	c.pruneDiagnostics(time.Now())
 	c.mu.RLock()
 	existing, found := c.apps[info.ID]
 	visible := c.appInventory == nil || c.appInventory[info.ID]
@@ -229,48 +276,75 @@ func (c *Client) updateInstalledApplications(installed []model.ApplicationInfo, 
 		c.mu.Unlock()
 		return errors.New("слишком много сохранённых приложений")
 	}
-	mode := c.trafficModeLocked()
-	if !full {
-		_, before := applicationScope(mode, c.apps, c.appInventory)
-		_, after := applicationScope(mode, next, inventory)
-		if mode == TrafficAll || mode == TrafficDual || slices.Equal(before, after) {
-			// TUN coverage can stay the same even when the proxy loses its
-			// identity or a newly installed package restores full trust.
-			available := mode == TrafficDual && c.secondaryAvailableLocked()
-			trusted := mode == TrafficDual && c.needsApplicationTunnelLocked()
-			err := c.saveInventoryLocked(next, inventory)
-			if err == nil && mode == TrafficDual && ((available && !c.secondaryAvailableLocked()) || (!trusted && c.needsApplicationTunnelLocked())) {
-				c.routeEpoch++
-				for conn, flow := range c.active {
-					if (flow.Route == policy.Secondary || flow.Route == policy.CompanionGateway) && c.routeFlowLocked(flow.key()) != flow.Route {
-						delete(c.active, conn)
-						conn.Close()
-					}
-				}
-			}
-			c.mu.Unlock()
-			return err
+	// next retains every saved grant, even when the package is now absent.
+	affected := make(map[string]bool)
+	var expands, removes bool
+	for id, app := range next {
+		before, after := scopeIdentity(c.apps[id], c.appInventory), scopeIdentity(app, inventory)
+		if before != after {
+			affected[id] = true
+			expands = expands || after.ID != ""
+			removes = removes || after.ID == ""
 		}
 	}
-	changed := !reflect.DeepEqual(next, c.apps) || !reflect.DeepEqual(inventory, c.appInventory)
-	c.mu.Unlock()
-	if !changed {
-		return c.applyApplicationScope()
+	mode := c.trafficModeLocked()
+	// A companion is allowed to be pending. Its verified identity controls
+	// both the gateway connection and every stream relayed through it.
+	proxyChanged := false
+	if p := c.config.External; mode == TrafficDual && p != nil {
+		proxyChanged = installedIdentity(c.apps[p.AppID], c.appInventory) != installedIdentity(next[p.AppID], inventory)
 	}
-	if err := c.prepareInstalledScope(mode, next, inventory); err != nil {
+	if c.config.Disabled {
+		defer c.mu.Unlock()
+		return c.saveInventoryLocked(next, inventory)
+	}
+	retry := full && c.powerError != ""
+	if len(affected) == 0 && !proxyChanged {
+		var err error
+		if !reflect.DeepEqual(next, c.apps) || !reflect.DeepEqual(inventory, c.appInventory) {
+			err = c.saveInventoryLocked(next, inventory)
+		}
+		c.mu.Unlock()
+		if err == nil && retry {
+			return c.applyApplicationScope()
+		}
 		return err
 	}
-	c.mu.Lock()
+	if mode == TrafficSelective && expands {
+		c.mu.Unlock()
+		// A vanished package cannot be added to a new Android allowlist.
+		// For a mixed replacement capture the superset under the OLD policy
+		// until the save commits. This does not grant device-wide VPN access.
+		capture := mode
+		if removes {
+			capture = TrafficAll
+		}
+		if err := c.prepareInstalledScope(capture, next, inventory); err != nil {
+			return err
+		}
+		c.mu.Lock()
+	}
 	if err := c.saveInventoryLocked(next, inventory); err != nil {
 		c.mu.Unlock()
+		if mode != TrafficSelective || !expands {
+			return err
+		}
 		return errors.Join(err, c.applyApplicationScope())
 	}
 	c.routeEpoch++
-	for flow := range c.active {
-		delete(c.active, flow)
-		flow.Close()
+	// An actual TUN replacement independently invalidates the entire stack.
+	// On the device-wide TUN only stale owners need to lose their sessions.
+	for conn, flow := range c.active {
+		secondary := mode == TrafficDual && (flow.Route == policy.Secondary || flow.Route == policy.CompanionGateway)
+		if affected[flow.AppID] || (secondary && (proxyChanged || c.routeFlowLocked(flow.key()) != flow.Route)) {
+			delete(c.active, conn)
+			conn.Close()
+		}
 	}
 	c.mu.Unlock()
+	if mode != TrafficSelective && !retry {
+		return nil
+	}
 	return c.applyApplicationScope()
 }
 

@@ -33,6 +33,10 @@ function load(name, scripts) {
   w.HTMLDialogElement.prototype.close = function(value) { this.returnValue = value; this.open = false; this.dispatchEvent(new w.Event('close')); };
   w.sessionStorage.setItem(name === 'client' ? 'local-token' : 'admin-token','test-only');
   w.fetch = async (url, options) => {
+    if (name === 'admin' && url === 'panel.html') {
+      assert.equal(options.headers.Authorization, 'Bearer test-only');
+      return {ok:true,status:200,text:async () => fs.readFileSync(path.join(root,name,url),'utf8')};
+    }
     if (options.method === 'POST') {
       const body = JSON.parse(options.body);
       writes.push({url,body});
@@ -192,6 +196,27 @@ async function testDualVPN() {
   } finally {w.close()}
 }
 
+async function testLimitedStatus() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window, d=w.document;
+  try {
+    await tick();
+    const health={limited:true,vpn_enabled:true,tunnel:true,guard:true};
+    w.linevpn={request:async()=>health,notify:()=>assert.fail('private notification in limited mode')};
+    await w.eval('update()');
+    assert.equal(d.querySelector('.shell').hidden,true);
+    assert.equal(d.getElementById('limited-status').hidden,false);
+    assert.match(d.getElementById('limited-heading').textContent,/запущены/);
+    health.power_error='network_error';
+    await w.eval('update()');
+    assert.match(d.getElementById('limited-heading').textContent,/Ошибка/);
+    delete w.linevpn;
+    await w.eval('update()');
+    assert.equal(d.getElementById('limited-status').hidden,true);
+    assert.equal(d.querySelector('.shell').hidden,false);
+    assert.equal(d.getElementById('dashboard').hidden,false);
+  } finally {w.close()}
+}
+
 async function testApplicationPicker() {
   const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window, d=w.document;
   const get=id=>d.getElementById(id);
@@ -212,6 +237,15 @@ async function testApplicationPicker() {
     };
     await w.eval('update()');
     assert.equal(get('add-application').hidden,false);
+    assert.equal(get('catalogue-warning').hidden,true);
+    state.catalogue_error='PackageManager <img src=x>';
+    await w.eval('update()');
+    assert.equal(get('catalogue-warning').hidden,false);
+    assert.equal(get('catalogue-warning').children.length,0);
+    assert.match(get('catalogue-warning').textContent,/Повторяем автоматически/);
+    delete state.catalogue_error;
+    await w.eval('update()');
+    assert.equal(get('catalogue-warning').textContent,'');
     w.eval("view('applications')");
     await get('add-application').onclick();
     assert.equal(get('package-picker').open,true);
@@ -267,6 +301,7 @@ async function testQueuedConfirmation(w, confirm) {
 
 (async () => {
   await testDualVPN();
+  await testLimitedStatus();
   await testApplicationPicker();
   const client = load('client',['traffic.js','activity.js','app.js']);
   const w = client.window, d = w.document, $ = id => d.getElementById(id);
@@ -416,6 +451,7 @@ async function testQueuedConfirmation(w, confirm) {
   const admin = load('admin',['app.js']);
   const a = admin.window, ad = a.document;
   try {
+    assert.equal(ad.querySelector('#accounts, #profile-view, #key-result, [data-filter]'),null);
     await tick();
     await testQueuedConfirmation(a,a.confirm);
     ad.querySelector('[data-filter="all"]').click();
@@ -439,7 +475,14 @@ async function testQueuedConfirmation(w, confirm) {
     assert.match(ad.getElementById('accounts').textContent,/Ничего не найдено/);
     input(a,'accounts-search','');
     assert.equal(ad.querySelectorAll('#accounts > .list-row').length,2);
+    a.fetch = async () => ({status:401,ok:false,json:async () => ({})});
+    await a.eval('refresh()');
+    assert.equal(ad.getElementById('login-card').hidden,false);
+    assert.equal(ad.querySelector('#accounts, #server-profile, #issued-key'),null);
+    assert.equal(a.sessionStorage.getItem('admin-token'),null);
   } finally { a.close(); }
+  await testPollingBackpressure();
+  await testDesktopRecovery();
   await testCombinedAuthentication();
   await testReopenedConfirmation();
   console.log('DOM checks passed: sources, historical search, every list, stable polling, correct action targets and safe text rendering.');
@@ -448,9 +491,10 @@ async function testQueuedConfirmation(w, confirm) {
 async function testReopenedConfirmation() {
   for (const name of ['client', 'admin']) {
     const dom=load(name,name==='client'?['traffic.js','activity.js','app.js']:['app.js']);
-    const w=dom.window,d=w.document.getElementById('confirm'),queued=[];
+    const w=dom.window,queued=[];
     try {
       await tick();
+      const d=w.document.getElementById('confirm');
       // Native dialog.close queues its event; a user can reopen before it runs.
       d.close=function(value){this.returnValue=value;this.open=false;queued.push(()=>this.dispatchEvent(new w.Event('close')))};
       const submit=value=>{
@@ -471,6 +515,45 @@ async function testReopenedConfirmation() {
       assert.equal(await escaped,false,'Escape approved the action');
     } finally { w.close(); }
   }
+}
+
+async function testDesktopRecovery() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window;
+  const $=id=>w.document.getElementById(id);
+  const state={...copy(fixture),device:{platform:'windows'},vpn_enabled:true,fail_closed:true,guard:false,tunnel:true,status:'ready'};
+  const calls=[];
+  let unavailable=false;
+  w.fetch=async (url,options)=>{
+    if(unavailable)throw Error('restarting');
+    if(options.method==='POST'){
+      calls.push({url,body:JSON.parse(options.body)});
+      Object.assign(state,{power_error:'',status:'ready',tunnel:true,guard:true});
+    }
+    return {ok:true,json:async()=>copy(state)};
+  };
+  try {
+    await w.eval('update()');
+    assert.notEqual($('status-label').textContent,'ЗАЩИТА ВКЛЮЧЕНА','fail_closed does not confirm the OS filter');
+    assert.match($('network-status').textContent,/включить VPN.*Фильтр не подтверждён.*TUN готов/);
+    Object.assign(state,{account_id:'',status:'network_error',power_error:'TUN failed',tunnel:false,guard:true});
+    await w.eval('update()');
+    assert.match($('network-status').textContent,/Фильтр применён.*TUN не готов/);
+    assert.match($('vpn-mode-note').textContent,/TUN failed/);
+    assert.equal($('vpn-toggle').textContent,'Выключить VPN');
+    assert.equal($('vpn-retry').hidden,false,'startup failure hidden before login');
+    const retry=$('vpn-retry').onclick();
+    assert.equal($('vpn-retry').disabled,true);
+    await $('vpn-retry').onclick();
+    await retry;
+    assert.deepEqual(calls,[{url:'/local/vpn',body:{enabled:true,retry:true}}]);
+    assert.equal($('confirm').open,false);
+    assert.equal($('vpn-retry').hidden,true);
+    assert.match($('network-status').textContent,/Фильтр применён.*TUN готов/);
+    unavailable=true;
+    await w.eval('update()');
+    assert.doesNotMatch($('vpn-mode-note').textContent,/Фильтр применён|TUN готов/);
+    assert.equal($('vpn-toggle').disabled,true);
+  } finally {w.close()}
 }
 
 async function testCombinedAuthentication() {
@@ -615,6 +698,7 @@ async function testCombinedAuthentication() {
     Object.assign(state,{status:'network_error',power_transition:false,power_error:'DNS restore failed'});
     await w.eval('update()');
     assert.equal($('vpn-toggle').textContent,'Повторить выключение');
+    assert.equal($('vpn-retry').hidden,true);
     assert.match($('hero-description').textContent,/DNS restore failed/);
     Object.assign(state,{status:'system_blocked',power_error:'',guard:true});
     w.LineBridge={settings(){},theme(){}};
@@ -692,10 +776,33 @@ async function testCombinedAuthentication() {
     // Even failed native enable must leave the explicit off button usable.
     Object.assign(state,{status:'network_error',power_error:'TUN failed'});
     await w.eval('update()');
+    assert.equal($('vpn-retry').hidden,true,'desktop retry must not bypass Android consent');
     assert.equal($('vpn-toggle').textContent,'Выключить VPN');
     const offAfterFailure=$('vpn-toggle').onclick();
     await tick();$('confirm').close('ok');await offAfterFailure;
     assert.equal(calls.at(-1).body.enabled,false);
     console.log('DOM integration passed: key login, device selection, pairing, one-time key and revoked-session power toggle.');
   } finally { w.close(); }
+}
+
+async function testPollingBackpressure() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window;
+  try {
+    await tick();
+    const fetch=w.fetch;
+    let release,calls=0;
+    w.fetch=async (...args)=>{
+      if(++calls===1)await new Promise(r=>{release=r});
+      return fetch(...args);
+    };
+    const pending=w.eval('update()');
+    for(let i=0;i<20;i++)w.eval('update(true)');
+    assert.equal(calls,1);
+    w.eval('update()'); w.eval('update()');
+    assert.equal(calls,1);
+    release(); await pending;
+    assert.equal(calls,2,'coalesce refreshes after a mutation');
+    await w.eval('update(true)');
+    assert.equal(calls,3);
+  } finally {w.close()}
 }

@@ -7,8 +7,11 @@ if ($errors.Count) { throw ($errors | Out-String) }
 . $scriptPath
 
 Test-DeployInput '8.8.8.8' 'root' 'ssh $() password' 'admin $() {{literal}} password' '22'
-Test-DeployInput '2606:4700:4700::1111' 'ubuntu' 'password' ('a' * 16) '2222'
+Test-DeployInput '2606:4700:4700::1111' 'ubuntu' 'password' ('a' * 16) '2222' 'true'
+Test-DeployInput '8.8.8.8' 'root' 'password' ('a' * 16) '22' 'false'
 $invalid = @(
+    @('8.8.8.8', 'root', 'password', ('a' * 16), '22', 'TRUE'),
+    @('8.8.8.8', 'root', 'password', ('a' * 16), '22', "false`ntrue"),
     @('8.8.8.8;id', 'root', 'password', ('a' * 16), '22'),
     @('8.8.8.8', '-oProxyCommand=id', 'password', ('a' * 16), '22'),
     @('8.8.8.8', 'root', 'password', ('a' * 16), '0'),

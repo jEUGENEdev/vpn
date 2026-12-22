@@ -1,5 +1,5 @@
 'use strict';
-const $=id=>document.getElementById(id);let token=sessionStorage.getItem('local-token')||'',state={},mode='login',lastEvent='',toastTimer,updateSequence=0,powerBusy=false,trafficBusy=false;
+const $=id=>document.getElementById(id);let token=sessionStorage.getItem('local-token')||'',state={},mode='login',toastTimer,updateSequence=0,powerBusy=false,trafficBusy=false;
 const params=new URLSearchParams(location.hash.slice(1));if(params.has('token')){token=params.get('token');sessionStorage.setItem('local-token',token);history.replaceState(null,'',location.pathname)}
 let theme=localStorage.getItem('theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
 function applyTheme() {
@@ -99,11 +99,35 @@ function renderDNSPool(){
 }
 function resetDeviceChoice(){$('device-choice-label').hidden=true;$('device-choice-hint').hidden=true;$('device-choice').required=false;$('device-choice').replaceChildren()}
 function chooseDevice(devices){const field=$('device-choice');field.replaceChildren(new Option('Выберите устройство',''));for(const d of devices||[])field.add(new Option(d.name+' · '+d.platform,d.id));field.add(new Option('Добавить текущее устройство','new'));field.required=true;$('device-choice-label').hidden=false;$('device-choice-hint').hidden=false;field.focus()}
-function render(){renderDeviceIdentity();const bound=!!state.account_id,reauth=state.status==='auth_required'||state.auth_required,logged=bound&&!reauth;$('tab-register').disabled=bound;$('tab-pair').disabled=bound;$('bootstrap').disabled=false;$('import-profile').disabled=false;renderPower();renderTrafficMode();$('auth-hint').textContent=reauth?'Срок доступа истёк или доступ отозван. Войдите в тот же аккаунт по актуальному ключу. При отзыве профиля сначала импортируйте новый.':mode==='register'?'Выберите имя. Сервер выдаст ключ, а администратор одобрит заявку.':'Вставьте ключ доступа. Имя аккаунта появится после входа.';if(reauth&&mode!=='login')authMode('login');$('setup').hidden=logged;$('dashboard').hidden=!logged;document.querySelectorAll('[data-view]').forEach(b=>b.disabled=!logged);if(!logged)return;const rules=state.rules||[],requests=requestGroups(),devices=state.devices||[];$('account-chip').textContent=state.login||'Аккаунт · '+state.account_id.slice(0,6);$('approved-count').textContent=rules.length;$('pending-count').textContent=requests.length;$('request-count').textContent=requests.length;$('device-count').textContent=devices.filter(d=>!d.revoked&&Date.parse(d.expires)>Date.now()).length;
-const dual=state.traffic_mode==='dual', scoped=state.native_app_scope&&!dual&&state.traffic_mode!=='all';$('guard-warning').hidden=!window.LineBridge||state.vpn_enabled===false||(!scoped&&state.guard);$('guard-title').textContent=scoped&&state.guard?'Android блокирует приложения вне VPN':'Защита при остановке приложения';$('guard-description').textContent=scoped?'В выборочном режиме приложения без разрешения используют обычную сеть. Системная настройка «Блокировать соединения без VPN» лишит их интернета. Без неё Android не гарантирует защиту при остановке процесса VPN.':'Включите «Постоянная VPN» и «Блокировать соединения без VPN» в Android. Это предотвращает прямой доступ при остановке процесса приложения.';const off=state.vpn_enabled===false&&state.status==='disabled'&&!powerBusy,ok=!off&&state.status==='ready'&&state.tunnel&&!state.protection_blocked;$('status-badge').dataset.status=ok?'ready':'warning';$('status-label').textContent=off?'VPN ВЫКЛЮЧЕН':ok?'ЗАЩИТА ВКЛЮЧЕНА':'ОЖИДАЕМ VPN';$('hero-description').textContent=off?'Вы отключили VPN. Все адреса и приложения подключаются напрямую. Правила сохранены.':ok?(state.traffic_mode==='all'?'Весь интернет-трафик приложений и DNS — через VPN. При сбое прямого обхода нет.':'VPN доступен только разрешённым приложениям. Остальной трафик — по сохранённым правилам.'):state.tunnel||state.guard?(state.traffic_mode==='all'?'VPN недоступен. Весь интернет-трафик заблокирован до восстановления или ручного выключения.':'VPN недоступен. Защищённые адреса и приложения не переходят на прямое подключение.'):'Туннель не запущен. Защита зависит от системной блокировки; откройте настройки VPN.';
+function render(){
+  const limited=state.limited===true;
+  $('limited-status').hidden=!limited;
+  document.querySelector('.shell').hidden=limited;
+  if(limited){
+    document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close('cancel'));
+    $('toast').hidden=true;
+    $('account-chip').textContent='Личная сеть';
+    $('limited-heading').textContent=state.power_transition?'Переключаем VPN…':
+      state.power_error?'Ошибка настройки сети':
+      !state.vpn_enabled?'VPN выключен':
+      state.tunnel&&state.guard?'Туннель и защита запущены':'VPN пока не готов';
+    return;
+  }
+  renderDeviceIdentity();const bound=!!state.account_id,reauth=state.status==='auth_required'||state.auth_required,logged=bound&&!reauth;$('tab-register').disabled=bound;$('tab-pair').disabled=bound;$('bootstrap').disabled=false;$('import-profile').disabled=false;renderPower();renderTrafficMode();$('auth-hint').textContent=reauth?'Срок доступа истёк или доступ отозван. Войдите в тот же аккаунт по актуальному ключу. При отзыве профиля сначала импортируйте новый.':mode==='register'?'Выберите имя. Сервер выдаст ключ, а администратор одобрит заявку.':'Вставьте ключ доступа. Имя аккаунта появится после входа.';if(reauth&&mode!=='login')authMode('login');$('setup').hidden=logged;$('dashboard').hidden=!logged;document.querySelectorAll('[data-view]').forEach(b=>b.disabled=!logged);if(!logged)return;const rules=state.rules||[],requests=requestGroups(),devices=state.devices||[];$('account-chip').textContent=state.login||'Аккаунт · '+state.account_id.slice(0,6);$('approved-count').textContent=rules.length;$('pending-count').textContent=requests.length;$('request-count').textContent=requests.length;$('device-count').textContent=devices.filter(d=>!d.revoked&&Date.parse(d.expires)>Date.now()).length;
+const dual=state.traffic_mode==='dual', scoped=state.native_app_scope&&!dual&&state.traffic_mode!=='all';$('guard-warning').hidden=!window.LineBridge||state.vpn_enabled===false||(!scoped&&state.guard);$('guard-title').textContent=scoped&&state.guard?'Android блокирует приложения вне VPN':'Защита при остановке приложения';$('guard-description').textContent=scoped?'В выборочном режиме приложения без разрешения используют обычную сеть. Системная настройка «Блокировать соединения без VPN» лишит их интернета. Без неё Android не гарантирует защиту при остановке процесса VPN.':'Включите «Постоянная VPN» и «Блокировать соединения без VPN» в Android. Это предотвращает прямой доступ при остановке процесса приложения.';
+const off=state.vpn_enabled===false&&state.status==='disabled'&&!powerBusy;
+const missingNetwork=desktopNetwork()&&!off&&(state.vpn_enabled!==true||state.guard!==true||state.tunnel!==true);
+const ok=!off&&!missingNetwork&&state.status==='ready'&&state.tunnel&&!state.protection_blocked;
+$('status-badge').dataset.status=ok?'ready':'warning';
+$('status-label').textContent=off?'VPN ВЫКЛЮЧЕН':ok?'ЗАЩИТА ВКЛЮЧЕНА':'ОЖИДАЕМ VPN';
+$('hero-description').textContent=off?'Вы отключили VPN. Все адреса и приложения подключаются напрямую. Правила сохранены.'
+  :missingNetwork?'Служба ещё не подтвердила готовность фильтра и туннеля.'
+  :ok?(state.traffic_mode==='all'?'Весь интернет-трафик приложений и DNS — через VPN. При сбое прямого обхода нет.':'VPN доступен только разрешённым приложениям. Остальной трафик — по сохранённым правилам.')
+  :state.tunnel||state.guard?(state.traffic_mode==='all'?'VPN недоступен. Весь интернет-трафик заблокирован до восстановления или ручного выключения.':'VPN недоступен. Защищённые адреса и приложения не переходят на прямое подключение.')
+  :'Туннель не запущен. Защита зависит от системной блокировки. Откройте настройки VPN.';
 if(dual&&ok)$('hero-description').textContent='«Сеть» обслуживает разрешённые адреса и доверенные приложения. Остальные подключения идут через второй VPN.';
-if(state.partial_outage){$('status-label').textContent='ОШИБКИ ОТДЕЛЬНЫХ СОЕДИНЕНИЙ';$('hero-description').textContent='Некоторые соединения завершились ошибкой. Повторные попытки идут через VPN; остальные соединения продолжают работать.';}
-$('sync-warning').hidden=off||!state.sync_pending;
+if(state.partial_outage&&!missingNetwork){$('status-label').textContent='ОШИБКИ ОТДЕЛЬНЫХ СОЕДИНЕНИЙ';$('hero-description').textContent='Некоторые соединения завершились ошибкой. Повторные попытки идут через VPN; остальные соединения продолжают работать.';}
+$('sync-warning').hidden=off||missingNetwork||!state.sync_pending;
 $('sync-warning').textContent='Не удалось обновить правила с сервера. Сохранённые правила и работающие VPN-соединения остаются активны.';
 const issues=off?[]:(state.vpn_issues||[]);
 $('vpn-issues').hidden=!issues.length;
@@ -132,14 +156,28 @@ $('other-route-description').textContent=off?'Все адреса идут на�
 $('other-route-tag').textContent=off?'Напрямую':dual?'По приложению':full?'Только VPN':'По правилам';
 renderPolicySync();renderDNSPool();renderTraffic();renderStableRules();renderStableDevices();
 renderActivity();
-for(const e of state.events||[]){if(Number(e.id)<=Number(lastEvent||0))continue;if(window.linevpn)window.linevpn.notify(e);lastEvent=e.id}}
+}
 function resetProfileUI(){
   // Reload drops cached rows, closures, codes and searches. Android keeps the
   // local service token in sessionStorage so it can still import a profile.
   for(const field of document.querySelectorAll('input'))field.value='';
   location.reload();
 }
-async function update(){
+// Skip periodic ticks during a read. Coalesce explicit refreshes into a
+// single follow-up so the UI sees changes committed while a read was pending.
+let statusRead, refreshRequested=false;
+function update(periodic=false){
+  if(statusRead){
+    if(!periodic){refreshRequested=true;++updateSequence}
+    return statusRead;
+  }
+  statusRead=readStatus().finally(()=>{
+    statusRead=undefined;
+    if(refreshRequested){refreshRequested=false;return update()}
+  });
+  return statusRead;
+}
+async function readStatus(){
   const sequence=++updateSequence;
   try{
     const fresh=await api('state');
@@ -148,11 +186,17 @@ async function update(){
     if((state.server||state.account_id)&&fresh.server===''&&fresh.account_id==='')return resetProfileUI();
     state=fresh;render();
   }catch(e){
-    if(powerBusy||state.power_transition)return;
-    $('vpn-toggle').disabled=true;$('traffic-mode').disabled=true;
+    if(sequence!==updateSequence)return;
+    if(state.limited){$('limited-heading').textContent='Служба не отвечает';return}
     $('secondary-edit').disabled=true;$('secondary-remove').disabled=true;$('secondary-save').disabled=true;
-    $('status-badge').dataset.status='warning';$('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';
-    $('hero-description').textContent='Состояние службы неизвестно. Не отключайте системную защиту: дождитесь перезапуска службы или явно выключите VPN.';
+    $('vpn-toggle').disabled=$('vpn-retry').disabled=$('traffic-mode').disabled=true;
+    $('network-status').hidden=$('vpn-retry').hidden=$('sync-warning').hidden=true;
+    $('network-status').textContent='';
+    $('vpn-mode-note').hidden=false;
+    $('vpn-mode-description').textContent='Служба не отвечает. Состояние фильтра и туннеля неизвестно.';
+    $('status-badge').dataset.status='warning';
+    $('status-label').textContent='СЛУЖБА НЕ ОТВЕЧАЕТ';
+    $('hero-description').textContent='Дождитесь перезапуска службы. Состояние VPN неизвестно.';
   }
 }
 function authMode(m){
@@ -204,6 +248,12 @@ $('rotate-access-key').onclick=async()=>{
   const b=$('rotate-access-key');b.disabled=true;
   try{const out=await act('access-key/rotate',{confirm:true,current_key:currentKey});showKey(out,'Новый ключ доступа')}catch(e){}finally{b.disabled=false}
 };
+function desktopNetwork(){
+  return !window.LineBridge&&(!!window.linevpn?.request||['windows','darwin'].includes(state.device?.platform));
+}
+function canRetryNetwork(){
+  return desktopNetwork()&&state.vpn_enabled===true&&!!state.power_error;
+}
 function renderPower(){
   const enabled=state.vpn_enabled!==false, pending=powerBusy||state.power_transition;
   $('setup-logout').hidden=!state.server&&!state.account_id;
@@ -211,7 +261,23 @@ function renderPower(){
   $('vpn-toggle').textContent=pending?'Переключаем…':!enabled&&state.power_error?'Повторить выключение':enabled?'Выключить VPN':'Включить VPN';
   $('vpn-toggle').disabled=!!pending||trafficBusy;$('vpn-toggle').setAttribute('aria-pressed',String(enabled));
   $('vpn-mode-note').hidden=false;
-  $('vpn-mode-note').textContent=pending?'Переключаем сетевые настройки. Фоновая служба может кратковременно перезапуститься.':state.power_error?'Не удалось переключить сеть: '+state.power_error:state.status==='system_blocked'?'Android блокирует интернет: прямой режим не запущен. Повторите переключение.':enabled?state.traffic_mode==='dual'?'Два VPN. При сбое соединение блокируется до восстановления своего маршрута.':state.traffic_mode==='all'?'Весь трафик через VPN. При сбое соединения блокируются. Выборочные разрешения сохранены.':'Разрешённые адреса и доверенные приложения используют только VPN. При сбое ждут восстановления. Прямой доступ — после ручного выключения.':'VPN выключен. Все соединения идут напрямую, без VPN-сервера. Правила сохранены.';
+  $('vpn-retry').hidden=!canRetryNetwork();
+  $('vpn-retry').disabled=!!pending||trafficBusy;
+  $('network-status').hidden=!desktopNetwork();
+  if(desktopNetwork()){
+    const off=!enabled&&state.status==='disabled'&&!pending;
+    const filter=state.guard===true?'Фильтр применён':off?'Фильтр снят':'Фильтр не подтверждён';
+    const tun=state.tunnel===true?'TUN готов':off?'TUN остановлен':'TUN не готов';
+    $('network-status').textContent=(enabled?'Выбрано включить VPN':'Выбрано выключить VPN')+' · '+filter+' · '+tun;
+  }
+  $('vpn-mode-description').textContent=pending?'Переключаем сетевые настройки. Фоновая служба может кратковременно перезапуститься.'
+    :state.power_error?'Ошибка настройки сети. '+state.power_error+(canRetryNetwork()?' Служба повторит подключение автоматически.':'')
+    :state.status==='system_blocked'?'Android блокирует интернет: прямой режим не запущен. Повторите переключение.'
+    :desktopNetwork()&&enabled&&(!state.guard||!state.tunnel)?'Ждём подтверждения системной защиты и запуска туннеля.'
+    :!enabled?'VPN выключен. Все соединения идут напрямую, без VPN-сервера. Правила сохранены.'
+    :state.traffic_mode==='dual'?'Два VPN. При сбое соединение блокируется до восстановления своего маршрута.'
+    :state.traffic_mode==='all'?'Весь трафик через VPN. При сбое соединения блокируются. Выборочные разрешения сохранены.'
+    :'Разрешённые адреса и доверенные приложения используют только VPN. При сбое ждут восстановления. Прямой доступ — после ручного выключения.';
 }
 function externalLabel(external){
   const app=(state.applications||[]).find(a=>a.id===external.app_id);
@@ -338,7 +404,7 @@ async function waitForPower(enabled){
     ++updateSequence;state=fresh;render();
     if(fresh.power_error)throw Error(fresh.power_error);
     if(fresh.status==='system_blocked')throw Error('Android блокирует интернет. Отключите блокировку без VPN в настройках.');
-    if(!fresh.power_transition&&fresh.vpn_enabled===enabled){lastEvent='';return;}
+    if(!fresh.power_transition&&fresh.vpn_enabled===enabled&&(!enabled||!desktopNetwork()||(fresh.guard===true&&fresh.tunnel===true))){return;}
   }
   throw Error('Служба не завершила переключение. Проверьте её состояние; сеть ещё не подтверждена.');
 }
@@ -356,25 +422,28 @@ function prepareAndroidVPN(){
     try{window.LineBridge.prepareVPN(id)}catch(e){finish(false,e.message)}
   });
 }
-async function changePower(enabled){
-  if(enabled)await prepareAndroidVPN();
-  const out=await api('vpn',{enabled,confirm:!enabled});
+async function changePower(enabled,retry=false){
+  if(enabled&&!retry)await prepareAndroidVPN();
+  const out=await api('vpn',retry?{enabled:true,retry:true}:{enabled,confirm:!enabled});
   ++updateSequence;state=out;render();
   if(out.power_transition)await waitForPower(enabled);
   if(state.power_error)throw Error(state.power_error);
   if(state.status==='system_blocked')throw Error('Android блокирует интернет. Отключите блокировку без VPN в настройках.');
   if(state.vpn_enabled!==enabled)throw Error('Служба не подтвердила состояние VPN.');
 }
-$('vpn-toggle').onclick=async()=>{
-  if(powerBusy||trafficBusy||state.power_transition)return;
-  const enabled=state.vpn_enabled===false&&!state.power_error;
+$('vpn-toggle').onclick=()=>requestPower(false);
+$('vpn-retry').onclick=()=>requestPower(true);
+async function requestPower(retry){
+  if(powerBusy||trafficBusy||state.power_transition||(retry&&!canRetryNetwork()))return;
+  const enabled=retry||(state.vpn_enabled===false&&!state.power_error);
   if(!enabled&&!await confirmChange('Выключить VPN?','Весь трафик этого устройства, включая разрешённые адреса и доверенные приложения, будет идти напрямую. Правила сохранятся.'))return;
   ++updateSequence;powerBusy=true;render();
   try{
-    await changePower(enabled);
-    toast(enabled?'VPN включён. Проверяем соединение.':'VPN выключен. Все соединения идут напрямую.');
-  }catch(e){toast(e.message);await update()}finally{powerBusy=false;render()}
-};
+    await changePower(enabled,retry);
+    toast(retry?'Повторная попытка завершена.':enabled?'VPN включён. Проверяем соединение.':'VPN выключен. Все соединения идут напрямую.');
+  }catch(e){toast(e.message)}
+  finally{powerBusy=false;await update()}
+}
 $('logout').onclick=$('setup-logout').onclick=async()=>{
   if(powerBusy||trafficBusy||state.power_transition||pendingActions)return toast('Дождитесь завершения текущего действия.');
   const turnOff=state.vpn_enabled!==false||!!state.power_error;
@@ -397,6 +466,6 @@ $('logout').onclick=$('setup-logout').onclick=async()=>{
 };
 $('rule-form').onsubmit=async e=>{e.preventDefault();try{await approve($('rule-input').value.trim());$('rule-input').value=''}catch(e){}};
 $('pair-device').onclick=async()=>{try{const out=await act('pair',{});$('pair-result').hidden=false;$('pair-result').textContent=out.code+' · действует 5 минут'}catch(e){}};
-authMode('login');initTraffic();initActivity();update();setInterval(update,2500);
+authMode('login');initTraffic();initActivity();update();setInterval(()=>update(true),2500);
 
 $("guard-settings").onclick=()=>{if(window.LineBridge)window.LineBridge.settings()};

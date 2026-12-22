@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -45,6 +46,21 @@ func (c *Client) disabled() bool {
 	return c.config.Disabled
 }
 
+// Both the public health endpoint and the single retry worker observe helper
+// loss immediately, without a second timer or a new privileged operation.
+func (c *Client) networkErrorLocked() string {
+	if c.powerError != "" || c.config.Disabled {
+		return c.powerError
+	}
+	if stopped(c.ownerStopped) {
+		return "Недоступно определение приложения. Служба перезапускается."
+	}
+	if stopped(c.dnsStopped) {
+		return "Недоступен DNS туннеля. Служба перезапускается."
+	}
+	return ""
+}
+
 // SetVPNEnabled persists intent before changing the OS, so a crash/restart
 // retries the same mode. Failed cleanup is visible and retryable, not "off".
 func (c *Client) SetVPNEnabled(enabled bool) error {
@@ -53,13 +69,53 @@ func (c *Client) SetVPNEnabled(enabled bool) error {
 	return c.setVPNEnabled(enabled)
 }
 
-// RetryNetwork retries the saved mode after native permission is granted.
-// Read intent under the same change lock as explicit off/on, so a retry cannot
-// overwrite a user switch with a stale value read before acquiring the lock.
+// AndroidRecovery reports independent failures without building a UI snapshot.
+// An explicit OFF stops automatic recovery, including under lockdown.
+func (c *Client) AndroidRecovery() (network, catalogue bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed || c.config.Disabled {
+		return false, false
+	}
+	return c.powerError != "", c.catalogueError != ""
+}
+
+// RetryNetwork only reapplies the saved network after a failed startup. Read
+// intent under change so that an earlier timer cannot undo an explicit OFF.
+// Retrying is not a power transition: do not rewrite the profile or tear down
+// healthy transports.
 func (c *Client) RetryNetwork() error {
 	c.change.Lock()
 	defer c.change.Unlock()
-	return c.setVPNEnabled(c.VPNEnabled())
+	network, _ := c.AndroidRecovery()
+	if !network || c.power == nil {
+		return nil
+	}
+	if err := c.power.Check(true); err != nil {
+		return err
+	}
+	err := c.power.Apply(true)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.powerError = ""
+	if err != nil {
+		c.powerError = err.Error()
+	}
+	return err
+}
+
+// A retry from a stale UI must never override a newer explicit off. Check
+// intent under the same lock as the background retry and power changes.
+func (c *Client) retryConnection(ctx context.Context) error {
+	c.change.Lock()
+	defer c.change.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.power == nil || c.appScope || !c.VPNEnabled() {
+		return errors.New("повтор подключения недоступен")
+	}
+	return c.setVPNEnabled(true)
 }
 
 func (c *Client) setVPNEnabled(enabled bool) error {
@@ -68,7 +124,9 @@ func (c *Client) setVPNEnabled(enabled bool) error {
 		c.mu.Unlock()
 		return errors.New("client stopped")
 	}
-	if c.powerPending || (c.config.Disabled == !enabled && c.powerError == "") {
+	changed := enabled != !c.config.Disabled
+	restarting := c.powerPending
+	if !changed && (restarting || c.networkErrorLocked() == "") {
 		c.mu.Unlock()
 		return nil
 	}
@@ -89,19 +147,23 @@ func (c *Client) setVPNEnabled(enabled bool) error {
 			return err
 		}
 	}
-	raw, err := json.Marshal(next)
-	if err == nil {
-		err = secure.Save(filepath.Join(c.dir, "profile.json"), raw)
-	}
-	if err != nil {
-		c.mu.Unlock()
-		if secondary != nil {
-			secondary.Close()
+	// Retrying existing intent requires no write.
+	if changed {
+		raw, err := json.Marshal(next)
+		if err == nil {
+			err = secure.Save(filepath.Join(c.dir, "profile.json"), raw)
 		}
-		return err
+		if err != nil {
+			c.mu.Unlock()
+			if secondary != nil {
+				secondary.Close()
+			}
+			return err
+		}
+		c.config = next
 	}
-	c.config = next
 	c.powerPending, c.powerError = true, ""
+	c.resetNotificationsLocked()
 	c.routeEpoch++
 	c.ready, c.vpnFailed = false, false
 	clear(c.vpnFailures)
@@ -122,6 +184,10 @@ func (c *Client) setVPNEnabled(enabled bool) error {
 	c.mu.Unlock()
 	// Native callbacks close/create TUNs and update their state. The packet
 	// stack and JNI callbacks also need c.mu, so do not hold it here.
+	if restarting {
+		return nil
+	}
+	var err error
 	if c.power != nil {
 		err = c.power.Apply(enabled)
 	}
@@ -131,6 +197,7 @@ func (c *Client) setVPNEnabled(enabled bool) error {
 		return nil
 	}
 	c.powerPending = false
+	c.noticeVersion = nextNotificationVersion.Add(1)
 	if err != nil {
 		c.powerError = err.Error()
 	}

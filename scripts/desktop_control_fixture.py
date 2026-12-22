@@ -50,9 +50,33 @@ def public_opener(data_dir):
     ctx=ssl.create_default_context(cadata=ssl.DER_cert_to_PEM_cert(base64.b64decode(public_certificate(data_dir))))
     return urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=ctx))
 
-def state(data_dir,token):
+def _read_state(data_dir,token):
     req=urllib.request.Request('https://127.0.0.1:17891/local/state',headers={'Authorization':'Bearer '+token})
     with public_opener(data_dir).open(req,timeout=3) as response:return json.load(response)
+
+
+def state(data_dir, token):
+    health = _read_state(data_dir, token)
+    flags = {'vpn_enabled', 'tunnel', 'guard', 'power_transition'}
+    assert set(health) == flags | {'power_error'}, 'Unexpected public status fields'
+    assert all(isinstance(health[key], bool) for key in flags)
+    assert health['power_error'] in ('', 'network_error')
+    return health
+
+
+def operator_session(data_dir):
+    directory = pathlib.Path('/Library/Application Support/LineVPN') if platform.system() == 'Darwin' else data_dir
+    try:
+        return json.loads((directory / 'desktop-operator.json').read_bytes())
+    except (OSError, ValueError):
+        raise RuntimeError('Operator session is unavailable') from None
+
+
+def owner_state(data_dir):
+    details = _read_state(data_dir, operator_session(data_dir)['status_token'])
+    assert {'account_id', 'server', 'applications', 'events', 'pending_protection'} <= details.keys()
+    return details
+
 
 if __name__=='__main__':
     import sys
@@ -60,5 +84,16 @@ if __name__=='__main__':
     data=pathlib.Path('/var/lib/linevpn') if platform.system()=='Darwin' else pathlib.Path(os.environ['PROGRAMDATA'])/'LineVPN'
     token=(data/'ui-token').read_text().strip()
     action=sys.argv[1]
-    result=state(data,token) if action=='state' else request(data,token,action,json.loads(sys.argv[2] if len(sys.argv)>2 else sys.stdin.read()))
-    print(json.dumps(result))
+    if action == 'state':
+        # Return only the fixture observations used by the native scripts.
+        health = state(data, token)
+        details = owner_state(data)
+        health.update({key: details[key] for key in ('attribution_available', 'dns_available')})
+        target = '1.1.1.1'
+        health['requests'] = [{'target': target} for row in details['requests'] or [] if row['target'] == target]
+        health['applications'] = [{'name': app['name'], 'id': app['id']} for app in details['applications'] or []
+                                  if app['name'] in ('curl', 'curl.exe')]
+        health['pending_protection'] = [target] if target in (details['pending_protection'] or []) else []
+        print(json.dumps(health))
+    else:
+        request(data,token,action,json.loads(sys.argv[2] if len(sys.argv)>2 else sys.stdin.read()))

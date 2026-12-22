@@ -47,24 +47,20 @@ func openDesktopOperator(dir string) (*desktopOperator, error) {
 		return nil, err
 	}
 	path := filepath.Join(dir, "desktop-operator.json")
-	token, err := writeOperatorToken(path)
+	session, err := writeOperatorSession(path)
 	if err != nil {
 		return nil, err
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;" + sid.String() + ")")
-	if err != nil {
+	if err = operatorFilePermissions(path, sid); err != nil {
 		return nil, err
 	}
-	acl, _, err := sd.DACL()
-	if err != nil {
-		return nil, err
-	}
-	if err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil); err != nil {
-		return nil, err
-	}
-	return &desktopOperator{token: token, confirm: func(ctx context.Context, summary string) (bool, error) {
+	return &desktopOperator{session: session, confirm: func(ctx context.Context, summary string) (bool, error) {
 		return promptWindowsOperator(ctx, sid, summary)
 	}}, nil
+}
+
+func operatorFilePermissions(path string, sid *windows.SID) error {
+	return setSessionACL(path, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GR;;;"+sid.String()+")")
 }
 
 func operatorSession(sid *windows.SID) (uint32, error) {

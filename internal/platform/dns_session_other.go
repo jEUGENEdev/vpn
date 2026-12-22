@@ -2,7 +2,7 @@
 
 package platform
 
-import "io"
+import "context"
 
 // Windows DNS belongs to the Wintun interface. Android uses VpnService.
-func startTunnelDNS() (io.Closer, error) { return nil, nil }
+func startTunnelDNS(context.Context) (*dnsSession, error) { return nil, nil }

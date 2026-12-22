@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/client"
 	"github.com/jEUGENEdev/vpn/internal/model"
@@ -35,7 +36,7 @@ func (p *idleService) InstalledApplications() (string, error) { return "[]", p.c
 func (p *idleService) OpenTunnel(all bool, applications string) (int64, error) {
 	p.opens++
 	p.all, p.applications = all, applications
-	return 0, errors.New("VPN permission revoked")
+	return -1, nil // Android establish() returned null after revocation
 }
 
 func TestAndroidCatalogueFailureKeepsRecoveryUI(t *testing.T) {
@@ -48,7 +49,7 @@ func TestAndroidCatalogueFailureKeepsRecoveryUI(t *testing.T) {
 	if url == "" || p.opens != 1 || !strings.Contains(Snapshot(), "package inventory unavailable") {
 		t.Fatal(Snapshot(), p.opens)
 	}
-	if err := current.c.SetVPNEnabled(false); err != nil {
+	if err := current.Load().c.SetVPNEnabled(false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(Snapshot(), `"status":"disabled"`) {
@@ -98,14 +99,14 @@ func TestAndroidOffStartupKeepsUIWithoutOpeningVPN(t *testing.T) {
 	if p.opens != 0 || url == "" || !strings.Contains(Snapshot(), `"status":"disabled"`) {
 		t.Fatal(Snapshot(), p.opens)
 	}
-	if err = current.c.SetVPNEnabled(true); err == nil {
+	if err = current.Load().c.SetVPNEnabled(true); err == nil {
 		t.Fatal("native enable failure hidden")
 	}
 	if !strings.Contains(Snapshot(), `"status":"network_error"`) || p.opens != 1 {
 		t.Fatal(Snapshot(), p.opens)
 	}
 	// The local UI still exists and explicit off can recover from a failed enable.
-	if err = current.c.SetVPNEnabled(false); err != nil {
+	if err = current.Load().c.SetVPNEnabled(false); err != nil {
 		t.Fatal(err)
 	}
 	if URL() != url || !strings.Contains(Snapshot(), `"status":"disabled"`) {
@@ -129,9 +130,9 @@ func TestAndroidStartupFailureLeavesControlUIAndNoTunnel(t *testing.T) {
 	}
 	defer Stop()
 	if url == "" || p.opens != 1 || !strings.Contains(Snapshot(), `"status":"network_error"`) || !strings.Contains(Snapshot(), `"tunnel":false`) {
-		t.Fatal(Snapshot(), url, p.opens)
+		t.Fatal("unexpected startup state", p.opens)
 	}
-	if err := current.c.SetVPNEnabled(false); err != nil {
+	if err := current.Load().c.SetVPNEnabled(false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(Snapshot(), `"status":"disabled"`) {
@@ -158,13 +159,13 @@ func TestAndroidRestartRetriesFailedTunnelWithoutReplacingControlUI(t *testing.T
 	if err != nil || retryURL != url || p.opens != 2 || p.closes != 0 {
 		t.Fatal("retry did not preserve the UI and retry Android", err, p.opens, p.closes)
 	}
-	if !strings.Contains(Snapshot(), `"status":"network_error"`) || !current.c.VPNEnabled() {
+	if !strings.Contains(Snapshot(), `"status":"network_error"`) || !current.Load().c.VPNEnabled() {
 		t.Fatal("failed retry changed enabled intent or hid the error", Snapshot())
 	}
-	if err := current.c.SetVPNEnabled(false); err != nil {
+	if err := current.Load().c.SetVPNEnabled(false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Start(dir, p); err != nil || p.opens != 2 || current.c.VPNEnabled() {
+	if _, err := Start(dir, p); err != nil || p.opens != 2 || current.Load().c.VPNEnabled() {
 		t.Fatal("opening the existing UI re-enabled a disabled VPN", err, Snapshot())
 	}
 }
@@ -174,7 +175,8 @@ type testTunnel struct {
 	closes int
 }
 
-func (t *testTunnel) Close() { t.closes++; t.c.SetTunnel(false) }
+func (t *testTunnel) Name() (string, error) { return "test-tun", nil }
+func (t *testTunnel) Close()                { t.closes++; t.c.SetTunnel(false) }
 
 func TestAndroidLockdownOffUsesDirectWithoutReleasingTunnel(t *testing.T) {
 	dir := t.TempDir()
@@ -271,5 +273,84 @@ func TestRefreshVerifiesKnownPackageOmittedByEnumeration(t *testing.T) {
 	}
 	if apps := c.State().(map[string]any)["applications"].([]model.Application); len(apps) != 0 {
 		t.Fatal("uninstalled application still selectable")
+	}
+}
+
+func TestAndroidRenameDoesNotReopenTunnelOnReapply(t *testing.T) {
+	c, err := client.New(t.TempDir(), &transport.Dialer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	app := model.ApplicationInfo{ID: strings.Repeat("a", 64), Name: "Before", Path: "example.allowed", Platform: "android"}
+	if err = c.SetInstalledApplications([]model.ApplicationInfo{app}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Action(t.Context(), "applications", map[string]any{"id": app.ID, "decision": "addresses"}); err != nil {
+		t.Fatal(err)
+	}
+	_, initial := c.ApplicationScope()
+	raw, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &idleService{}
+	tun := &testTunnel{c: c}
+	s := &session{c: c, p: p, t: tun, scope: "false:" + string(raw)}
+	c.SetNetworkController(s)
+	app.Name = "After"
+	if err := c.SetInstalledApplications([]model.ApplicationInfo{app}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(true); err != nil || p.opens != 0 || p.closes != 0 || tun.closes != 0 {
+		t.Fatalf("renaming reopened TUN: opens=%d err=%v", p.opens, err)
+	}
+}
+
+type retryService struct {
+	idleService
+	retried chan struct{}
+}
+
+func (p *retryService) OpenTunnel(bool, string) (int64, error) {
+	p.opens++
+	if p.opens == 2 {
+		close(p.retried)
+	}
+	return 0, errors.New("temporary establish failure")
+}
+
+func TestAndroidStartupRetriesWithoutActivity(t *testing.T) {
+	p := &retryService{retried: make(chan struct{})}
+	url, err := Start(t.TempDir(), p)
+	if err != nil || url == "" {
+		t.Fatal("control UI unavailable", err)
+	}
+	defer Stop()
+	select {
+	case <-p.retried:
+		if URL() != url {
+			t.Fatal("retry replaced the control UI")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("control UI is alive but no second OpenTunnel after transient failure")
+	}
+}
+
+func TestAndroidCatalogueAndTunnelFailuresAreIndependent(t *testing.T) {
+	p := &idleService{catalogueError: errors.New("inventory unavailable")}
+	if _, err := Start(t.TempDir(), p); err != nil {
+		t.Fatal(err)
+	}
+	defer Stop()
+	var state struct {
+		Power     string `json:"power_error"`
+		Catalogue string `json:"catalogue_error"`
+	}
+	if err := json.Unmarshal([]byte(Snapshot()), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Power != errConsentRequired.Error() || !strings.Contains(state.Catalogue, "inventory unavailable") {
+		t.Fatalf("power_error=%q catalogue_error=%q", state.Power, state.Catalogue)
 	}
 }

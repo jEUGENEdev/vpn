@@ -34,17 +34,27 @@ type ApplicationInfo struct {
 	Name     string `json:"name"`
 	Path     string `json:"path"`
 	Platform string `json:"platform"`
+	// Local capture binding. The signed package ID, not its temporary UID,
+	// is the stable key for account decisions across reinstallations.
+	AndroidUID int `json:"android_uid,omitempty"`
 }
 
 type Application struct {
 	ApplicationInfo
-	Decision  string    `json:"decision"`
-	FirstSeen time.Time `json:"first_seen"`
-	LastSeen  time.Time `json:"last_seen"`
-	Target    string    `json:"target"`
+	Decision string `json:"decision"`
+	// Local status only. The persistent catalogue uses Policy().
+	FirstSeen time.Time `json:"first_seen,omitzero"`
+	LastSeen  time.Time `json:"last_seen,omitzero"`
+	Target    string    `json:"target,omitempty"`
 	// Legacy decisions have neither flag and are migrated only if absent.
 	SyncPending   bool `json:"sync_pending,omitempty"`
 	SyncConfirmed bool `json:"sync_confirmed,omitempty"`
+}
+
+// Policy keeps the OS identity and all decisions, including unsent changes.
+func (a Application) Policy() Application {
+	return Application{ApplicationInfo: a.ApplicationInfo, Decision: a.Decision,
+		SyncPending: a.SyncPending, SyncConfirmed: a.SyncConfirmed}
 }
 
 type RequestGroup struct {

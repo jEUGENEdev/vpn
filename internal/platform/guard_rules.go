@@ -23,3 +23,28 @@ func guardRules(name string) (string, error) {
 	}
 	return rules + "block drop out quick all\n", nil
 }
+
+// A fresh install has written /etc/pf.conf but its hook may not yet be live.
+// Never replay that file over dynamically installed rules. Only bootstrap a
+// stock (or empty) filter, preserving the system hooks and their subanchors.
+func pfHookUpdate(live string) (string, error) {
+	var stock strings.Builder
+	foreign := false
+	for _, line := range strings.Split(live, "\n") {
+		switch strings.TrimSpace(line) {
+		case "":
+		case `anchor "linevpn" all`, `anchor "linevpn"`:
+			return "", nil
+		case `scrub-anchor "com.apple/*" all fragment reassemble`, `scrub-anchor "com.apple/*" all`:
+			stock.WriteString("scrub-anchor \"com.apple/*\"\n")
+		case `anchor "com.apple/*" all`:
+			stock.WriteString("anchor \"com.apple/*\"\n")
+		default:
+			foreign = true
+		}
+	}
+	if foreign {
+		return "", errors.New("В активных правилах PF отсутствует anchor linevpn. Сторонние правила оставлены без изменений.")
+	}
+	return stock.String() + "anchor \"linevpn\"\n", nil
+}

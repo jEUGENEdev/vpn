@@ -8,7 +8,9 @@ import android.webkit.WebView;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Bundle;
@@ -19,6 +21,7 @@ import androidx.test.platform.app.InstrumentationRegistry;
 import org.junit.Test;
 import static org.junit.Assert.*;
 import mobile.Mobile;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import java.net.*;
 import java.io.*;
@@ -28,6 +31,7 @@ import java.nio.charset.StandardCharsets;
 public class VpnSmokeTest {
     private static final String PROBE_URL = "http://10.0.2.2:8765/probe";
     private static final String PROBE_BODY = "linevpn-native-ok";
+    private static final String FIXTURE = "dev.linevpn.catalogue.fixture";
     private android.app.Instrumentation getInstrumentation() { return InstrumentationRegistry.getInstrumentation(); }
     private Network vpnNetwork;
     private void assertLoopbackOwners(String signedID) throws Exception {
@@ -56,6 +60,34 @@ public class VpnSmokeTest {
         }
     }
 
+    private int tunnelDescriptors() throws Exception {
+        File[] descriptors = new File("/proc/self/fd").listFiles();
+        assertNotNull("Cannot inspect process descriptors", descriptors);
+        int count = 0;
+        for (File fd : descriptors) {
+            try {
+                if (android.system.Os.readlink(fd.getPath()).endsWith("/tun")) count++;
+            } catch (android.system.ErrnoException e) {
+                // Unrelated sockets and the directory FD can close during enumeration.
+                if (e.errno != android.system.OsConstants.ENOENT) throw e;
+            }
+        }
+        return count;
+    }
+    private void assertNoRecapture(boolean revoked) throws Exception {
+        // Observe through the first retry interval. Fail on any reopening.
+        long deadline = SystemClock.elapsedRealtime() + 1600;
+        do {
+            assertEquals(revoked ? "stopped" : "running", Mobile.status());
+            if (!revoked) {
+                JSONObject state = new JSONObject(Mobile.snapshot());
+                assertFalse(state.getBoolean("vpn_enabled"));
+                assertFalse(state.getBoolean("tunnel"));
+            }
+            assertEquals("Unexpected TUN after off or revocation", 0, tunnelDescriptors());
+            Thread.sleep(200);
+        } while (SystemClock.elapsedRealtime() < deadline);
+    }
     private JSONObject probeOtherApplication() throws Exception {
         CountDownLatch ready = new CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<String> result = new java.util.concurrent.atomic.AtomicReference<>();
@@ -116,6 +148,52 @@ public class VpnSmokeTest {
             Thread.sleep(100);
         }
         fail("VPN network did not reach enabled=" + enabled);
+    }
+    private String vpnInterface(ConnectivityManager connectivity) {
+        NetworkCapabilities caps = connectivity.getNetworkCapabilities(vpnNetwork);
+        assertTrue("Original VPN network lost", caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN));
+        LinkProperties links = connectivity.getLinkProperties(vpnNetwork);
+        assertNotNull(links);
+        assertNotNull(links.getInterfaceName());
+        return links.getInterfaceName();
+    }
+    private String changePackage(ConnectivityManager connectivity, String tun, String mode,
+                                 String command, String label) throws Exception {
+        try (InputStream input = new android.os.ParcelFileDescriptor.AutoCloseInputStream(
+                getInstrumentation().getUiAutomation().executeShellCommand("pm " + command))) {
+            assertEquals(command, "Success", new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8)).readLine());
+        }
+        // Wait for the service's real package broadcasts. Never trigger a manual rescan.
+        long deadline = SystemClock.elapsedRealtime() + 15000;
+        do {
+            JSONObject state = new JSONObject(Mobile.snapshot());
+            assertTrue(state.getBoolean("tunnel"));
+            assertEquals(mode, state.getString("traffic_mode"));
+            assertEquals("", state.optString("power_error"));
+            org.json.JSONArray apps = state.getJSONArray("applications");
+            JSONObject fixture = null;
+            for (int i = 0; i < apps.length(); i++) {
+                JSONObject app = apps.getJSONObject(i);
+                if (FIXTURE.equals(app.getString("path"))) {
+                    assertNull("Duplicate package", fixture);
+                    fixture = app;
+                }
+            }
+            if (fixture != null) assertEquals("pending", fixture.getString("decision"));
+            if (fixture == null ? label == null : fixture.getString("name").equals(label)) {
+                assertEquals("Package change replaced TUN", tun, vpnInterface(connectivity));
+                return fixture == null ? null : fixture.getString("id");
+            }
+            Thread.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Catalogue did not reflect " + command + " in " + mode);
+    }
+    private void assertPackageRefresh(ConnectivityManager connectivity, String mode) throws Exception {
+        awaitVPNNetwork(connectivity, true);
+        String tun = vpnInterface(connectivity);
+        String id = changePackage(connectivity, tun, mode, "install /data/local/tmp/linevpn-catalogue-1.apk", "Fixture 1");
+        assertEquals(id, changePackage(connectivity, tun, mode, "install -r /data/local/tmp/linevpn-catalogue-2.apk", "Fixture 2"));
+        changePackage(connectivity, tun, mode, "uninstall " + FIXTURE, null);
     }
     private void assertDirectProbe(String stage, ConnectivityManager connectivity) throws Exception {
         Log.i("LineVpnSmoke", "Direct probe: " + stage + " on " + vpnNetwork);
@@ -338,6 +416,81 @@ public class VpnSmokeTest {
         }
         throw new AssertionError("Client DOM loaded but its visible WebView remained blank");
     }
+    private static final class SlowStartup extends StartupProbe {
+        static final String PREFIX = "dev.linevpn.fixture.pending";
+        final CountDownLatch waiting = new CountDownLatch(1);
+        final CountDownLatch cancel = new CountDownLatch(1);
+        final CountDownLatch finished = new CountDownLatch(1);
+
+        @Override public String inventory(String real) throws Exception {
+            JSONArray apps = new JSONArray(real);
+            for (int i = apps.length(); i < 512; i++) {
+                apps.put(new JSONObject().put("platform", "android").put("path", PREFIX + i)
+                        .put("name", "Pending " + i).put("id", String.format(java.util.Locale.ROOT, "%064x", i + 1)));
+            }
+            return apps.toString();
+        }
+
+        @Override public void afterReady() throws InterruptedException {
+            waiting.countDown();
+            try { cancel.await(10, TimeUnit.SECONDS); }
+            finally { finished.countDown(); }
+        }
+    }
+
+    // Keep Go Start inside the real WaitTunnelReady callback. Never call Go
+    // from a heartbeat or wait synchronously for a stalled main looper.
+    private Activity launchDuringSlowStartup(Intent intent) throws Exception {
+        SlowStartup probe = new SlowStartup();
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        AtomicReference<Activity> resumed = new AtomicReference<>();
+        StartupProbe.active = probe;
+        try {
+            Activity first = getInstrumentation().startActivitySync(intent);
+            reopenStoppedVPN(first);
+            assertTrue("TUN readiness callback missing", probe.waiting.await(30, TimeUnit.SECONDS));
+            android.app.Instrumentation.ActivityMonitor monitor =
+                    getInstrumentation().addMonitor(MainActivity.class.getName(), null, false);
+            try {
+                long start = SystemClock.elapsedRealtime(), maxDelay = 0;
+                int replies = 0;
+                main.post(first::recreate);
+                do {
+                    long sent = SystemClock.elapsedRealtime();
+                    CountDownLatch reply = new CountDownLatch(1);
+                    main.post(() -> {
+                        Activity next = monitor.getLastActivity();
+                        if (next != null && next != first && first.isDestroyed() && next.hasWindowFocus()
+                                && probe.finished.getCount() != 0) resumed.set(next);
+                        reply.countDown();
+                    });
+                    assertTrue("Main looper stalled during WaitTunnelReady", reply.await(1, TimeUnit.SECONDS));
+                    maxDelay = Math.max(maxDelay, SystemClock.elapsedRealtime() - sent);
+                    replies++;
+                } while (!probe.finished.await(100, TimeUnit.MILLISECONDS));
+                long elapsed = SystemClock.elapsedRealtime() - start;
+                Log.i("LineVpnSmoke", "WaitTunnelReady UI probe ms=" + elapsed + " replies=" + replies + " max_ms=" + maxDelay);
+                assertTrue("Missed the readiness wait during Activity startup", elapsed >= 8000 && replies >= 40);
+                assertNotNull("Recreated Activity never received focus during startup", resumed.get());
+            } finally { getInstrumentation().removeMonitor(monitor); }
+            long deadline = SystemClock.elapsedRealtime() + 30000;
+            while (!"running".equals(Mobile.status()) && SystemClock.elapsedRealtime() < deadline) Thread.sleep(200);
+            assertEquals("Native VPN service did not start", "running", Mobile.status());
+            JSONArray apps = new JSONObject(Mobile.snapshot()).getJSONArray("applications");
+            assertEquals("Large catalogue missing during startup", 512, apps.length());
+            for (int i = 0; i < apps.length(); i++) {
+                JSONObject app = apps.getJSONObject(i);
+                if (app.getString("path").startsWith(SlowStartup.PREFIX)) assertEquals("pending", app.getString("decision"));
+            }
+        } finally {
+            main.removeCallbacksAndMessages(null);
+            StartupProbe.active = null;
+            probe.cancel.countDown();
+            Mobile.refreshApplications();
+        }
+        assertFalse("Synthetic catalogue survived refresh", Mobile.snapshot().contains(SlowStartup.PREFIX));
+        return resumed.get();
+    }
     @Test public void testNativeTunnelDNSAndFailClosedApproval() throws Exception {
         NativeNotifications notices = NativeNotifications.INSTANCE;
         assertTrue("Lockdown warning missing for excluded applications",
@@ -358,12 +511,11 @@ public class VpnSmokeTest {
         awaitHostBeforeVPN(connectivity);
         Intent intent = new Intent(target, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        Activity activity = getInstrumentation().startActivitySync(intent);
-        long deadline = System.currentTimeMillis() + 30000;
-        while (!"running".equals(Mobile.status()) && System.currentTimeMillis() < deadline) Thread.sleep(200);
-        assertEquals("Native VPN service did not start", "running", Mobile.status());
+        Activity activity = launchDuringSlowStartup(intent);
+        int initialDescriptors = tunnelDescriptors();
+        assertTrue("Expected retained and Go tunnel descriptors", initialDescriptors >= 2);
         assertTrue(new JSONObject(Mobile.snapshot()).getBoolean("tunnel"));
-        deadline = System.currentTimeMillis() + 10000;
+        long deadline = System.currentTimeMillis() + 10000;
         while (vpnNetwork == null && System.currentTimeMillis() < deadline) {
             for (Network network : connectivity.getAllNetworks()) {
                 NetworkCapabilities capabilities = connectivity.getNetworkCapabilities(network);
@@ -412,6 +564,7 @@ public class VpnSmokeTest {
         JSONObject protectedProbe = probeOtherApplication();
         assertTrue("Approved app still bypasses Android VPN", protectedProbe.getBoolean("vpn"));
         assertFalse("Offline trusted app leaked directly", protectedProbe.has("body"));
+        assertPackageRefresh(connectivity, "selective");
         request(base+"local/applications",token,new JSONObject().put("id",otherID).put("decision","denied").toString());
         assertExcludedApplication();
         request(base+"local/traffic-mode",token,"{\"mode\":\"all\"}");
@@ -419,6 +572,7 @@ public class VpnSmokeTest {
         assertTrue("Full mode omitted an unapproved app", fullProbe.getBoolean("vpn"));
         assertFalse("Full mode leaked directly", fullProbe.has("body"));
         assertLoopbackOwners(otherID);
+        assertPackageRefresh(connectivity, "all");
         request(base+"local/traffic-mode",token,"{\"mode\":\"selective\"}");
         assertExcludedApplication();
         awaitVPNNetwork(connectivity, true);
@@ -434,6 +588,7 @@ public class VpnSmokeTest {
             awaitVPNNetwork(connectivity, true);
             assertDirectProbe("Selective forwarding after replacement " + replacement, connectivity);
         }
+        assertEquals("Tunnel descriptors leaked across replacements", initialDescriptors, tunnelDescriptors());
         JSONObject snapshot = new JSONObject(Mobile.snapshot());
         org.json.JSONArray proposals = snapshot.getJSONArray("requests");
         for (int i=0; i<proposals.length(); i++) assertNotEquals("Healthy direct traffic must not prompt", "10.0.2.2", proposals.getJSONObject(i).getString("target"));
@@ -462,6 +617,7 @@ public class VpnSmokeTest {
         for (int cycle = 0; cycle < 2; cycle++) {
             power(false);
             awaitVPNNetwork(connectivity, false);
+            assertNoRecapture(false);
             assertEquals(PROBE_BODY, requestOnNetwork(null, PROBE_URL, null, null).trim());
             Network active = connectivity.getActiveNetwork();
             assertNotNull("No ordinary network after off", active);
@@ -502,6 +658,7 @@ public class VpnSmokeTest {
         while (!"stopped".equals(Mobile.status()) && System.currentTimeMillis() < deadline) Thread.sleep(100);
         assertEquals("stopped", Mobile.status());
         awaitVPNNetwork(connectivity, false);
+        assertNoRecapture(true);
         assertEquals(PROBE_BODY, requestOnNetwork(null, PROBE_URL, null, null).trim());
 
     }

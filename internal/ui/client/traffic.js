@@ -109,6 +109,10 @@ function renderApplications() {
   $('application-consent').hidden=dual;
   $('application-count').textContent = (state.pending_applications || []).filter(a=>!isSecondaryClient(a.id)).length;
   $('attribution-note').hidden = !!state.attribution_available;
+  const warning = $('catalogue-warning');
+  warning.hidden = !state.catalogue_error;
+  setText(warning, warning.hidden ? '' : 'Не удалось обновить список приложений. ' +
+    (state.vpn_enabled === false ? 'Повторим при включении VPN. ' : 'Повторяем автоматически. ') + state.catalogue_error);
   reconcileRows($('applications-list'), apps, a => a.id, applicationRows,
     app => {
       const choices = [

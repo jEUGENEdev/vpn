@@ -7,19 +7,27 @@ import (
 	"github.com/jEUGENEdev/vpn/internal/secure"
 )
 
+type operatorCredentials struct {
+	Token       string `json:"token"`        // Request a native confirmation.
+	StatusToken string `json:"status_token"` // Read diagnostics only.
+}
+
 type desktopOperator struct {
-	token   string
+	session operatorCredentials
 	confirm func(context.Context, string) (bool, error)
 	close   func()
 }
 
-// The token only enables a request for native consent. It is never a service
-// credential or a settings grant. Publish it privately before granting read.
-func writeOperatorToken(path string) (string, error) {
-	token := secure.Token()
-	body, err := json.Marshal(map[string]string{"token": token})
+// Replace the file privately before granting the installer's UID/SID read
+// access. Never reuse either credential, even across a service restart.
+func writeOperatorSession(path string) (operatorCredentials, error) {
+	session := operatorCredentials{Token: secure.Token(), StatusToken: secure.Token()}
+	body, err := json.Marshal(session)
 	if err != nil {
-		return "", err
+		return operatorCredentials{}, err
 	}
-	return token, secure.Save(path, body)
+	if err = secure.Save(path, body); err != nil {
+		return operatorCredentials{}, err
+	}
+	return session, nil
 }

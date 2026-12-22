@@ -17,6 +17,11 @@
 </head>
 <body>
 <a class="skip-link" href="#main-content">Перейти к содержимому</a>
+<section id="limited-status" class="card" hidden aria-labelledby="limited-heading">
+<span class="eyebrow">СЕТЬ · СОСТОЯНИЕ СЛУЖБЫ</span>
+<h1 id="limited-heading" role="status"></h1>
+<p>Профиль, настройки и история доступны в учётной записи, из которой установили приложение.</p>
+</section>
 <div class="shell">
 <aside class="sidebar">
 <a class="brand" href="#main-content" aria-label="Сеть — к содержимому">
@@ -56,7 +61,13 @@
 <button id="vpn-toggle" class="primary" type="button" aria-pressed="true" disabled="">Проверяем VPN…</button>
 </div>
 </header>
-<p id="vpn-mode-note" class="vpn-mode-note" role="status" hidden="">VPN выключен. Весь трафик идёт напрямую. Сохранённые правила начнут действовать после включения.</p>
+<div id="vpn-mode-note" class="vpn-mode-note" hidden>
+<div role="status">
+<strong id="network-status" hidden></strong>
+<p id="vpn-mode-description"></p>
+</div>
+<button id="vpn-retry" class="secondary" type="button" hidden>Повторить подключение</button>
+</div>
 <section class="traffic-mode-panel card" aria-label="Маршрутизация">
 <label for="traffic-mode">Режим трафика</label>
 <select id="traffic-mode" aria-describedby="traffic-mode-description" disabled>
@@ -246,6 +257,7 @@
 <p>В выборочном режиме каждому приложению нужно разрешение на VPN. Решения для приложений сохраняются в аккаунте и восстанавливаются после переустановки при совпадении приложения и платформы.</p>
 </div>
 <button id="add-application" class="secondary" type="button" hidden>Добавить приложение</button>
+<p id="catalogue-warning" role="status" class="small" hidden></p>
 <p id="attribution-note" class="small" hidden="">Источник соединений не определяется. В выборочном режиме доступ к VPN заблокирован для неизвестных приложений. Режим «Весь трафик» разрешает VPN всему устройству.</p>
 <label class="sr-only" for="applications-search">Приложение, путь, домен или IP</label>
 <input id="applications-search" class="list-search" type="search" placeholder="Приложение, путь, домен или IP" autocomplete="off" spellcheck="false" aria-controls="applications-list" aria-describedby="applications-search-status" name="applications-search" autocapitalize="none">

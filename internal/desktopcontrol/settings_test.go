@@ -27,6 +27,9 @@ func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
 	if req.Code != 201 || json.Unmarshal(req.Body.Bytes(), &ticket) != nil {
 		t.Fatal("session not staged")
 	}
+	if b.SettingsReviewPending() {
+		t.Fatal("unprivileged proposal delayed recovery")
+	}
 	path := settingsPrefix + "traffic-mode"
 	for _, token := range []string{"status-token", "private-token", ticket["id"], ticket["receipt"]} {
 		if doRequest(h, "POST", path, token, "{}").Code != 401 {
@@ -38,10 +41,16 @@ func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
 	if json.Unmarshal(r.Body.Bytes(), &review) != nil || !strings.Contains(review["summary"], "12 часов") {
 		t.Fatal("scope missing from approval")
 	}
+	if !b.SettingsReviewPending() {
+		t.Fatal("settings review could be interrupted")
+	}
 	body, _ := json.Marshal(map[string]string{"digest": review["digest"]})
 	r = doRequest(b.Privileged(), "POST", "/commit?id="+ticket["id"], "private-token", string(body))
 	if r.Code != 200 || strings.Contains(r.Body.String(), "token") {
 		t.Fatal("grant leaked to helper")
+	}
+	if !b.SettingsReviewPending() {
+		t.Fatal("lost uncollected grant")
 	}
 	if doRequest(h, "GET", "/local/control/result/"+ticket["id"], "status-token", "").Code != 404 {
 		t.Fatal("grant leaked to status reader")
@@ -55,6 +64,9 @@ func TestSettingsGrantScopeAndServiceRestart(t *testing.T) {
 	}
 	if json.Unmarshal(r.Body.Bytes(), &result) != nil || result.Body.Expires != now.Add(settingsLifetime).Unix() {
 		t.Fatal("no approved grant")
+	}
+	if b.SettingsReviewPending() {
+		t.Fatal("collected grant still delayed recovery")
 	}
 	token := result.Body.Token
 	for _, action := range []string{"applications", "rules", "dismiss", "vpn", "traffic-mode", "applications/add"} {

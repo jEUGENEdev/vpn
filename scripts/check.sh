@@ -43,6 +43,7 @@ if [[ "$suite" == all || "$suite" == desktop ]]; then
   node scripts/test-desktop-globs.cjs
   node scripts/test-desktop-control.cjs
   node scripts/test-desktop-startup.cjs
+  node scripts/test-desktop-notifications.cjs
   python3 scripts/test-branding.py
 fi
 

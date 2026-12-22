@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,8 @@ type Client struct {
 	appInventory map[string]bool
 	observed     map[string]*observation
 	ownerLookup  owner.Lookup
+	ownerStopped <-chan struct{}
+	dnsStopped   <-chan struct{}
 	Direct       *transport.Dialer
 	DNS          *FakeDNS
 	Events       *events.Center
@@ -72,17 +75,22 @@ type Client struct {
 	vpnFailures  map[activeFlow]time.Time
 	routeEpoch   uint64
 	closed       bool
+	running      bool
 	power        NetworkController
 	powerPending bool
 	powerError   string
 	appScope     bool
 	dnsSlots     chan struct{}
 
+	catalogueError  string
+	noticeVersion   int64
+	noticeFloor     int64
 	policySyncError string
 }
 
 var ErrVPNUnavailable = errors.New("VPN недоступен; прямое подключение запрещено")
 var ErrApplicationPermission = errors.New("приложению не разрешён VPN; защищённый адрес заблокирован")
+var errOwnerUnavailable = errors.New("не удалось подтвердить разрешения владельца сокета, прямое подключение запрещено")
 
 type APIError struct {
 	Status  int
@@ -104,6 +112,7 @@ func New(dir string, dialer *transport.Dialer) (*Client, error) {
 	}
 	direct.Deny = append(append([]netip.Prefix(nil), direct.Deny...), fakePrefixes...)
 	c := &Client{identity: nativeDeviceIdentity(), dir: dir, Direct: &direct, DNS: f, Events: events.New(), pending: map[string]time.Time{}, sent: map[string]time.Time{}, resolved: map[string]time.Time{}, dismissed: map[string]bool{}, active: map[io.Closer]activeFlow{}, apps: map[string]model.Application{}, observed: map[string]*observation{}, status: "setup", requests: []model.Request{}, devices: []model.Device{}}
+	c.noticeVersion = nextNotificationVersion.Add(1)
 	c.dnsSlots = make(chan struct{}, 64)
 	raw, e := secure.ReadPrivateFile(filepath.Join(dir, "profile.json"))
 	if e == nil {
@@ -159,6 +168,7 @@ func (c *Client) Close() {
 		return
 	}
 	c.closed = true
+	c.resetDiagnosticsLocked()
 	c.status = "stopped"
 	secondary := c.secondary
 	c.secondary = nil
@@ -279,6 +289,9 @@ func (c *Client) SetBootstrap(uri string) error {
 	raw, _ := json.Marshal(next)
 	if e = secure.Save(filepath.Join(c.dir, "profile.json"), raw); e != nil {
 		return e
+	}
+	if api != c.config.API || pin != c.config.Pin {
+		c.resetDiagnosticsLocked()
 	}
 	c.config = next
 	c.configureHTTP()
@@ -413,6 +426,9 @@ func (c *Client) applyProfile(p model.Profile, acknowledged []model.ApplicationR
 	c.config = next
 	c.routeEpoch++
 	c.apps = apps
+	if old.AccountID != p.AccountID || old.DeviceID != p.DeviceID || old.Token != p.Token {
+		c.resetDiagnosticsLocked()
+	}
 	if next.Disabled {
 		c.vpn.Close()
 		c.appVPN.Close()
@@ -466,6 +482,24 @@ func (c *Client) sync(ctx context.Context, background bool) error {
 }
 
 func (c *Client) syncLocked(ctx context.Context, background bool) error {
+	c.pruneDiagnostics(time.Now())
+	c.mu.RLock()
+	retry := background && c.power != nil && !c.appScope && !c.config.Disabled && !c.powerPending && c.networkErrorLocked() != ""
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// The desktop network must come up even before login. Android owns
+	// permission/catalogue retries and must not reopen its TUN here.
+	if retry {
+		if gate, ok := c.power.(interface{ DeferNetworkRetry() bool }); ok && gate.DeferNetworkRetry() {
+			return nil
+		}
+		if err := c.setVPNEnabled(true); err != nil {
+			return err
+		}
+	}
 	c.mu.RLock()
 	logged := c.config.Profile.Token != "" && !(background && c.config.Disabled && c.pendingPolicyCountLocked() == 0) && !c.powerPending && c.powerError == ""
 	c.mu.RUnlock()
@@ -486,12 +520,7 @@ func (c *Client) syncLocked(ctx context.Context, background bool) error {
 				e = fmt.Errorf("доступ отозван; не удалось очистить локальные ключи: %w", saveErr)
 			}
 		}
-		// A timeout/5xx from the control API says nothing about live VPN
-		// streams. Only an explicit access rejection invalidates credentials.
 		c.mu.Unlock()
-		if revoked && !c.disabled() {
-			c.Events.Outage(time.Now(), "Доступ к VPN отозван или истёк. Разрешённые адреса и доверенные приложения заблокированы до восстановления доступа или выключения VPN.")
-		}
 		return e
 	}
 	c.mu.RLock()
@@ -499,6 +528,9 @@ func (c *Client) syncLocked(ctx context.Context, background bool) error {
 	ready := c.ready
 	disabled := c.config.Disabled
 	c.mu.RUnlock()
+	if old.AccountID != "" && old.AccountID != s.Profile.AccountID {
+		return errors.New("смена аккаунта запрещена")
+	}
 	// Server transport settings can change without changing the account's
 	// policy revision (for example an SNI, REALITY key or XHTTP path change).
 	// Compare the same generated configuration that applyProfile installs.
@@ -514,12 +546,25 @@ func (c *Client) syncLocked(ctx context.Context, background bool) error {
 	c.mu.Lock()
 	c.syncPending = false
 	c.lastSync = time.Now()
-	c.requests = s.Requests
+	c.requests = nil
 	c.devices = s.Devices
 	c.dismissed = map[string]bool{}
 	// Keep local discoveries visible until the next GET confirms server storage.
 	for _, request := range s.Requests {
-		if request.DirectFailed && c.sent[request.Target] == c.pending[request.Target] {
+		if !request.DirectFailed || request.Dismissed || c.lastSync.Sub(request.LastSeen) >= events.Retention {
+			continue
+		}
+		if len(c.requests) >= maxDiagnostics {
+			break
+		}
+		// Old servers can return historical observations for other devices.
+		// Retain only the current failure. Source attribution is always local.
+		at := request.LastSeen
+		if at.After(c.lastSync) {
+			at = c.lastSync
+		}
+		c.requests = append(c.requests, model.Request{Target: request.Target, DirectFailed: true, FirstSeen: at, LastSeen: at, Count: 1})
+		if c.sent[request.Target] == c.pending[request.Target] {
 			delete(c.pending, request.Target)
 			delete(c.sent, request.Target)
 		}
@@ -537,7 +582,7 @@ func (c *Client) syncLocked(ctx context.Context, background bool) error {
 		}
 	}
 	for target := range c.pending {
-		if o := c.observed[target]; o == nil || !o.Failed || time.Since(o.LastFailure) >= 30*time.Minute {
+		if o := c.observed[target]; o == nil || !o.Failed || time.Since(o.LastFailure) >= events.Retention {
 			delete(c.pending, target)
 			delete(c.sent, target)
 			continue
@@ -574,11 +619,10 @@ func (c *Client) syncLocked(ctx context.Context, background bool) error {
 		}
 	}
 	c.mu.RLock()
-	vpnFailed := c.vpnFailed
-	c.mu.RUnlock()
-	if !vpnFailed && !disabled && ready {
+	if !c.vpnFailed && !disabled && ready {
 		c.Events.Recovered(time.Now())
 	}
+	c.mu.RUnlock()
 	policyErr := c.syncSavedPolicy(ctx)
 	if err := c.ensureApplicationTunnel(ctx); err != nil {
 		return err
@@ -586,45 +630,81 @@ func (c *Client) syncLocked(ctx context.Context, background bool) error {
 	return policyErr
 }
 func (c *Client) Run(ctx context.Context) {
+	c.mu.Lock()
+	if c.running || c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.running = true
+	failedStartup := c.networkErrorLocked() != ""
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.running = false
+		c.mu.Unlock()
+	}()
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
-	for {
+	// Wait one full interval after each failed worker startup. The local
+	// control API remains available for an immediate retry or explicit off.
+	if !failedStartup {
 		c.sync(ctx, true)
+	}
+	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			c.sync(ctx, true)
 		}
 	}
 }
 func (c *Client) SetTunnel(ready bool) { c.mu.Lock(); c.tunnel = ready; c.mu.Unlock() }
-func (c *Client) State() any {
+func (c *Client) captureStatus() *statusSnapshot {
 	// Read bbolt outside the lock shared with active traffic.
 	pool := c.DNS.status()
+	c.pruneDiagnostics(time.Now())
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	status := c.status
-	appPending := c.needsApplicationTunnelLocked() && c.config.Profile.AppUUID == ""
-	secondaryBlocked := c.config.TrafficMode == TrafficDual && (!c.secondaryAvailableLocked() || (c.config.External != nil && c.ownerLookup == nil))
-	if c.ready && (c.vpnFailed || appPending || secondaryBlocked) {
-		status = "degraded"
-	}
-	if c.config.Disabled {
-		status = "disabled"
-	}
-	if c.config.Disabled && c.guard && !c.tunnel {
-		status = "system_blocked"
-	}
-	if c.powerError != "" {
-		status = "network_error"
-	}
-	if c.powerPending {
-		status = "switching"
-	}
-	requests := c.requestsLocked()
-	apps, pendingApps := c.applicationSnapshotLocked()
-	rules := c.effectiveRules()
-	return map[string]any{"dns_pool": pool, "secondary_external": c.config.External, "secondary_configured": c.config.Secondary != "" || c.config.External != nil, "secondary_unavailable": !c.config.Disabled && secondaryBlocked, "native_app_scope": c.appScope, "traffic_mode": c.trafficModeLocked(), "policy_sync_pending": c.pendingPolicyCountLocked(), "policy_sync_error": c.policySyncError, "vpn_issues": c.vpnIssuesLocked(), "sync_pending": c.syncPending, "device": c.identity, "status": status, "vpn_enabled": !c.config.Disabled, "fail_closed": true, "protection_blocked": !c.config.Disabled && (!c.ready || c.vpnFailed || appPending || secondaryBlocked || !c.tunnel || c.powerError != ""), "partial_outage": !c.config.Disabled && c.ready && c.tunnel && (c.vpnFailed || appPending || secondaryBlocked), "power_transition": c.powerPending, "power_error": c.powerError, "auth_required": c.status == "auth_required" || (c.config.Profile.AccountID != "" && c.config.Profile.Token == ""), "login": c.config.Profile.Login, "tunnel": c.tunnel, "guard": c.guard, "account_id": c.config.Profile.AccountID, "device_id": c.config.Profile.DeviceID, "server": c.config.API, "rules": rules, "rule_sources": c.ruleSourcesLocked(rules), "pending_protection": c.config.Pinned, "requests": requests, "request_groups": groupRequests(requests), "applications": apps, "pending_applications": pendingApps, "app_tunnel": c.ready && c.config.Profile.AppUUID != "", "attribution_available": c.ownerLookup != nil, "devices": c.devices, "events": c.Events.List(), "last_sync": c.lastSync, "revision": c.config.Profile.Revision}
+	state := c.protectionStatusLocked()
+	attribution := c.ownerLookup != nil && !stopped(c.ownerStopped)
+	dns := c.tunnel && !c.config.Disabled && !stopped(c.dnsStopped)
+	powerError := c.networkErrorLocked()
+	return c.statusSnapshotLocked(time.Now(), map[string]any{
+		"catalogue_error":       c.catalogueError,
+		"dns_pool":              pool,
+		"secondary_external":    c.config.External,
+		"secondary_configured":  c.config.Secondary != "" || c.config.External != nil,
+		"secondary_unavailable": state.SecondaryUnavailable,
+		"native_app_scope":      c.appScope,
+		"traffic_mode":          state.TrafficMode,
+		"policy_sync_pending":   c.pendingPolicyCountLocked(),
+		"policy_sync_error":     c.policySyncError,
+		"sync_pending":          state.SyncPending,
+		"device":                c.identity,
+		"status":                state.Status,
+		"vpn_enabled":           state.VPNEnabled,
+		"fail_closed":           true,
+		"protection_blocked":    state.ProtectionBlocked,
+		"partial_outage":        state.PartialOutage,
+		"power_transition":      state.PowerTransition,
+		"power_error":           powerError,
+		"auth_required":         c.status == "auth_required" || (c.config.Profile.AccountID != "" && c.config.Profile.Token == ""),
+		"login":                 c.config.Profile.Login,
+		"tunnel":                c.tunnel,
+		"guard":                 state.Guard,
+		"account_id":            c.config.Profile.AccountID,
+		"device_id":             c.config.Profile.DeviceID,
+		"server":                c.config.API,
+		"pending_protection":    slices.Clone(c.config.Pinned),
+		"app_tunnel":            c.ready && c.config.Profile.AppUUID != "",
+		"attribution_available": attribution,
+		"dns_available":         dns,
+		"devices":               slices.Clone(c.devices),
+		"events":                c.Events.List(),
+		"last_sync":             c.lastSync,
+		"revision":              c.config.Profile.Revision,
+	})
 }
 func (c *Client) Action(ctx context.Context, path string, data any) (any, error) {
 	if path == "logout" {
@@ -661,6 +741,15 @@ func (c *Client) Action(ctx context.Context, path string, data any) (any, error)
 		enabled, ok := fields["enabled"].(bool)
 		if !ok {
 			return nil, errors.New("укажите enabled: true или false")
+		}
+		if retry, present := fields["retry"]; present {
+			if retry != true || !enabled {
+				return nil, errors.New("повтор доступен только для включённого VPN")
+			}
+			if err := c.retryConnection(ctx); err != nil {
+				return nil, err
+			}
+			return c.State(), nil
 		}
 		if !enabled && fields["confirm"] != true {
 			return nil, errors.New("подтвердите прямое подключение без VPN")
@@ -790,8 +879,8 @@ func (c *Client) dialApplication(ctx context.Context, network, target string, po
 	return c.dialAtEpoch(ctx, network, target, port, app, nil)
 }
 
-// A DNS request selected in full mode must not become a direct query if the
-// user changes modes before its upstream connection is opened.
+// Reject policy changes during DNS handling or socket owner lookup, as
+// well as changes while the upstream connection itself is being opened.
 func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port uint16, app model.ApplicationInfo, requiredEpoch *uint64) (net.Conn, error) {
 	// Non-TUN callers can supply IP literals directly. Check them before
 	// observing the destination or selecting a route.
@@ -813,23 +902,38 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 		c.mu.Unlock()
 		return nil, errors.New("policy changed before connection")
 	}
-	c.observeLocked(target, app, time.Now())
+	// Owner lookup runs outside mu. Reject a result from a previous install
+	// even if the package and signer (and therefore the account ID) match.
+	if app.Platform == "android" && !c.config.Disabled && c.trafficModeLocked() != TrafficAll {
+		if known, ok := c.apps[app.ID]; ok && (known.Path != app.Path || (known.AndroidUID != 0 && known.AndroidUID != app.AndroidUID)) {
+			c.mu.Unlock()
+			return nil, ErrApplicationPermission
+		}
+	}
+	if !c.config.Disabled {
+		c.observeLocked(target, app, time.Now())
+	}
 	key := flowKey{Target: target, AppID: app.ID, Network: network, Port: port}
 	route := c.routeFlowLocked(key)
 	secondary, external := c.secondary, c.config.External
 	protected := c.wantsVPNLocked(target, app.ID)
 	missingConsent := !c.config.Disabled && c.config.TrafficMode != TrafficAll && policy.Approved(c.effectiveRules(), target) && !c.applicationAllowedLocked(app.ID)
 	epoch := c.routeEpoch
+	if route == policy.Block && protected && !missingConsent {
+		c.Events.ConnectionOutage(time.Now(), "VPN недоступен. Прямое подключение запрещено; ждём восстановления VPN или ручного выключения.", target, app)
+	}
 	if route == policy.Block {
 		defer c.mu.Unlock()
 		if missingConsent {
 			return nil, ErrApplicationPermission
 		}
 		if protected {
-			c.Events.ConnectionOutage(time.Now(), "VPN недоступен. Прямое подключение запрещено; ждём восстановления VPN или ручного выключения.", target, app)
 			return nil, ErrVPNUnavailable
 		}
-		return nil, errors.New("invalid destination")
+		if _, err := policy.NormalizeTarget(target); err != nil {
+			return nil, errors.New("invalid destination")
+		}
+		return nil, errOwnerUnavailable
 	}
 	c.mu.Unlock()
 	addr := net.JoinHostPort(target, fmt.Sprint(port))
@@ -850,31 +954,34 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 		// Literal, validated IP and port only. Never resolve a supplied name.
 		conn, err = c.Direct.DialContext(ctx, network, external.Endpoint.String())
 	case policy.Direct:
-		conn, err = c.Direct.DialContext(ctx, network, addr)
+		conn, err = c.Direct.DialWhile(ctx, network, addr, func() bool {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			return !c.closed && c.routeEpoch == epoch && c.routeFlowLocked(key) == policy.Direct
+		})
 	default:
 		return nil, ErrVPNUnavailable
 	}
 	if err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if err != nil && route != policy.Direct {
+	if err != nil {
 		c.mu.Lock()
 		if c.closed || c.routeEpoch != epoch {
 			c.mu.Unlock()
 			return nil, errors.New("policy changed during connection")
 		}
+		if route == policy.Direct {
+			if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				c.directFailureLocked(target, app.ID, time.Now())
+			}
+			c.mu.Unlock()
+			return nil, err
+		}
 		c.failVPNLocked(key.via(route))
 		c.Events.ConnectionOutage(time.Now(), "Ошибка VPN. Прямое подключение запрещено. Повторное соединение использует VPN.", target, app)
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %v", ErrVPNUnavailable, err)
-	}
-	if err != nil {
-		if route == policy.Direct {
-			if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
-				c.directFailure(target, app.ID, time.Now())
-			}
-		}
-		return nil, err
 	}
 	c.mu.Lock()
 	current := c.routeFlowLocked(key)

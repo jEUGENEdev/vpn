@@ -21,7 +21,7 @@ func TestInstallerReadiness(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ui-token"), []byte(token), 0600); err != nil {
 		t.Fatal(err)
 	}
-	status, body, calls := 200, `{"vpn_enabled":false}`, 0
+	status, body, calls := 200, `{"vpn_enabled":false,"tunnel":false,"guard":false}`, 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if r.Method != "GET" || r.URL.Path != "/local/state" || r.Header.Get("Authorization") != "Bearer "+token {
@@ -42,9 +42,14 @@ func TestInstallerReadiness(t *testing.T) {
 		t.Fatal(err)
 	}
 	invalidStates := []string{`{}`, `{"vpn_enabled":"yes"}`, `broken`,
+		`{"vpn_enabled":false}`, `{"vpn_enabled":false,"guard":false}`, `{"vpn_enabled":false,"tunnel":false}`,
+		`{"vpn_enabled":true,"tunnel":true,"fail_closed":true}`,
 		`{"vpn_enabled":true}`, `{"vpn_enabled":true,"tunnel":false,"guard":true}`,
 		`{"vpn_enabled":true,"tunnel":true,"guard":false}`,
 		`{"vpn_enabled":true,"tunnel":true,"guard":true,"power_error":"TUN failed"}`,
+		`{"vpn_enabled":true,"tunnel":true,"guard":true,"power_transition":true}`,
+		`{"vpn_enabled":false,"power_transition":true}`,
+		`{"vpn_enabled":false,"guard":true}`, `{"vpn_enabled":false,"tunnel":true}`,
 		`{"vpn_enabled":false,"power_error":"cleanup failed"}`}
 	for _, invalid := range invalidStates {
 		body = invalid
@@ -52,7 +57,7 @@ func TestInstallerReadiness(t *testing.T) {
 			t.Fatal("invalid status accepted")
 		}
 	}
-	status, body = 401, `{"vpn_enabled":false}`
+	status, body = 401, `{"vpn_enabled":false,"tunnel":false,"guard":false}`
 	if checkService(context.Background(), dir, server.URL) == nil {
 		t.Fatal("unauthenticated service accepted")
 	}

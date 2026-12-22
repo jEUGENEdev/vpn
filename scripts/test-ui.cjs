@@ -64,7 +64,7 @@ async function testAdminProfile(page) {
   await testAdminRotation(page);
   await page.locator('#logout').click();
   await page.locator('#login-card').waitFor({state:'visible'});
-  if (await page.locator('#server-profile').inputValue() || await page.locator('#profile-view').isVisible()) {
+  if (await page.locator('#server-profile, #profile-view, #accounts, #issued-key').count()) {
     throw Error('logout retained a visible profile');
   }
 }
@@ -294,6 +294,13 @@ async function testPower(page) {
   await page.reload();await page.waitForFunction(()=>document.getElementById('vpn-toggle').textContent==='Включить VPN');
   await page.locator('#vpn-toggle').click();await page.waitForFunction(()=>document.getElementById('vpn-toggle').textContent==='Выключить VPN');
   if(state.vpn_enabled!==true||powerChanges!==count+2)throw Error('on/off commands not applied once');
+  Object.assign(state,{status:'network_error',power_error:'DNS failed',tunnel:false,guard:true});
+  await page.evaluate(()=>update());
+  const retry=page.getByRole('button',{name:'Повторить подключение',exact:true});
+  await retry.click();
+  await page.waitForFunction(()=>document.getElementById('status-badge').dataset.status==='ready');
+  const command=clientCalls.filter(call=>call.path==='/local/vpn').at(-1).data;
+  if(powerChanges!==count+3||!command.enabled||!command.retry||command.confirm||await retry.isVisible())throw Error('desktop retry toggled VPN or repeated the action');
 }
 async function testAdminRotation(page) {
   const before=bootstrapProfile;

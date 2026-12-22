@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -14,11 +15,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jEUGENEdev/vpn/internal/events"
 	"github.com/jEUGENEdev/vpn/internal/model"
 	"github.com/jEUGENEdev/vpn/internal/owner"
 	"github.com/jEUGENEdev/vpn/internal/policy"
 	"github.com/jEUGENEdev/vpn/internal/secure"
 )
+
+type observedSource struct {
+	model.ApplicationInfo
+	at time.Time
+}
 
 type observation struct {
 	Failures               map[string]*directFailureState
@@ -26,8 +33,8 @@ type observation struct {
 	Failed                 bool
 	FirstSeen, LastSeen    time.Time
 	Count                  int
-	Sources                map[string]model.ApplicationInfo
-	Unknown                bool
+	Sources                map[string]observedSource
+	Unknown                time.Time
 }
 type directFailureState struct {
 	Times  []time.Time
@@ -65,14 +72,30 @@ func (c *Client) loadApplications() error {
 		if id != a.ID || !validApplication(a.ApplicationInfo) || (a.Decision != "pending" && a.Decision != "addresses" && a.Decision != "trusted" && a.Decision != "denied") {
 			return errors.New("неверное разрешение приложения")
 		}
+		apps[id] = a.Policy()
 	}
 	if apps != nil {
+		// Validate the whole catalogue before replacing an old snapshot, even
+		// when there is no remote rule change to trigger a normal save.
+		clean, err := json.Marshal(apps)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(raw, clean) {
+			if err := secure.Save(filepath.Join(c.dir, "applications.json"), clean); err != nil {
+				return err
+			}
+		}
 		c.apps = apps
 	}
 	return nil
 }
 func (c *Client) saveApplications(apps map[string]model.Application) error {
-	raw, err := json.Marshal(apps)
+	saved := make(map[string]model.Application, len(apps))
+	for id, app := range apps {
+		saved[id] = app.Policy()
+	}
+	raw, err := json.Marshal(saved)
 	if err != nil {
 		return err
 	}
@@ -88,6 +111,7 @@ func (c *Client) addDesktopApplication(info model.ApplicationInfo) (model.Applic
 	}
 	c.change.Lock()
 	defer c.change.Unlock()
+	c.pruneDiagnostics(time.Now())
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -116,6 +140,24 @@ func (c *Client) addDesktopApplication(info model.ApplicationInfo) (model.Applic
 	return app, nil
 }
 
+// SetDesktopHealth binds the two privileged child lifetimes to this worker.
+// A closed channel stops new flows synchronously, even before the service
+// receives its restart notification. Other platforms have no child channels.
+func (c *Client) SetDesktopHealth(ownerStopped, dnsStopped <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ownerStopped, c.dnsStopped = ownerStopped, dnsStopped
+}
+
+func stopped(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Client) SetOwnerLookup(lookup owner.Lookup) {
 	c.mu.Lock()
 	c.ownerLookup = lookup
@@ -131,7 +173,7 @@ func (c *Client) lookupApplication(ctx context.Context, network string, source, 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	app, err := lookup(ctx, network, source, dest)
-	if err != nil || !validApplication(app) {
+	if err != nil || ctx.Err() != nil || !validApplication(app) {
 		return model.ApplicationInfo{}
 	}
 	return app
@@ -146,11 +188,14 @@ func (c *Client) observeLocked(target string, app model.ApplicationInfo, now tim
 			a = model.Application{ApplicationInfo: app, Decision: "pending", FirstSeen: now, LastSeen: now, Target: target}
 			a.Decision, a.SyncConfirmed = c.restoredApplicationDecisionLocked(app)
 			c.apps[app.ID] = a
-			if a.Decision == "trusted" && c.config.TrafficMode == TrafficDual {
+			if a.Decision == "trusted" {
 				c.invalidateApplicationFlowsLocked(app.ID)
 			}
 			_ = c.saveApplications(c.apps)
 		} else if exists {
+			if a.FirstSeen.IsZero() || now.Sub(a.FirstSeen) >= events.Retention {
+				a.FirstSeen = now
+			}
 			a.LastSeen = now
 			a.Target = target
 			c.apps[app.ID] = a
@@ -158,11 +203,11 @@ func (c *Client) observeLocked(target string, app model.ApplicationInfo, now tim
 	}
 	o, exists := c.observed[target]
 	if !exists {
-		if len(c.observed) >= 1000 {
+		if len(c.observed) >= maxDiagnostics {
 			oldest := ""
 			var at time.Time
 			for host, v := range c.observed {
-				if (!v.Failed || now.Sub(v.LastFailure) >= 30*time.Minute) && (oldest == "" || v.LastSeen.Before(at)) {
+				if (!v.Failed || now.Sub(v.LastFailure) >= events.Retention) && (oldest == "" || v.LastSeen.Before(at)) {
 					oldest = host
 					at = v.LastSeen
 				}
@@ -173,20 +218,24 @@ func (c *Client) observeLocked(target string, app model.ApplicationInfo, now tim
 			delete(c.observed, oldest)
 			delete(c.pending, oldest)
 			delete(c.sent, oldest)
+			delete(c.resolved, oldest)
 		}
-		o = &observation{FirstSeen: now, Sources: map[string]model.ApplicationInfo{}}
+		o = &observation{FirstSeen: now, Sources: map[string]observedSource{}}
 		c.observed[target] = o
+	}
+	if now.Sub(o.FirstSeen) >= events.Retention {
+		o.FirstSeen, o.Count = now, 0
 	}
 	o.LastSeen = now
 	o.Count++
 	if validApplication(app) {
-		if len(o.Sources) < 16 {
-			o.Sources[app.ID] = app
-		} else if _, ok := o.Sources[app.ID]; !ok {
-			o.Unknown = true
+		if _, ok := o.Sources[app.ID]; ok || len(o.Sources) < 16 {
+			o.Sources[app.ID] = observedSource{app, now}
+		} else {
+			o.Unknown = now
 		}
 	} else {
-		o.Unknown = true
+		o.Unknown = now
 	}
 }
 
@@ -199,12 +248,20 @@ func (c *Client) routeLocked(target, appID string) policy.Route {
 	if c.config.Disabled {
 		return policy.Direct
 	}
+	if stopped(c.ownerStopped) || stopped(c.dnsStopped) {
+		return policy.Block
+	}
 	ready := c.ready && !c.powerPending && c.powerError == ""
 	if c.config.TrafficMode == TrafficAll {
 		if !ready || c.config.Profile.AppUUID == "" {
 			return policy.Block
 		}
 		return policy.AppVPN
+	}
+	// A socket lookup may have started before a package was removed or
+	// lost its unique UID. Saved consent alone no longer authorizes it.
+	if c.appInventory != nil && !c.appInventory[appID] && c.apps[appID].Platform == "android" {
+		return policy.Block
 	}
 	route := policy.Decide(c.effectiveRules(), target, ready)
 	if route != policy.Direct {
@@ -213,7 +270,11 @@ func (c *Client) routeLocked(target, appID string) policy.Route {
 		}
 		return route
 	}
-	if app, ok := c.apps[appID]; ok && app.Decision == "trusted" {
+	app, known := c.apps[appID]
+	if !known && c.couldBeTrustedLocked(appID) {
+		return policy.Block
+	}
+	if app.Decision == "trusted" {
 		if !ready || c.config.Profile.AppUUID == "" {
 			return policy.Block
 		}
@@ -238,9 +299,27 @@ func (c *Client) routeLocked(target, appID string) policy.Route {
 	return route
 }
 
+// An unidentified flow may belong to any trusted app in scope, even
+// before the server acknowledges local trust or issues an app credential.
+func (c *Client) couldBeTrustedLocked(appID string) bool {
+	if appID == "" && c.needsApplicationTunnelLocked() {
+		return true
+	}
+	// A restored account rule may precede first discovery (or the local
+	// catalogue may be full). It can prevent direct, never grant access.
+	for _, rule := range c.config.Profile.ApplicationRules {
+		if rule.Decision != "trusted" || (appID != "" && rule.ID != appID) {
+			continue
+		}
+		if _, local := c.apps[rule.ID]; !local && (c.appInventory == nil || c.appInventory[rule.ID]) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) applicationAllowedLocked(appID string) bool {
-	decision := c.apps[appID].Decision
-	return decision == "addresses" || decision == "trusted"
+	return scopeIdentity(c.apps[appID], c.appInventory).ID != ""
 }
 
 func (c *Client) wantsVPNLocked(target, appID string) bool {
@@ -338,14 +417,14 @@ func (c *Client) invalidateApplicationFlowsLocked(id string) {
 	c.routeEpoch++
 	trusted := c.apps[id].Decision == "trusted"
 	for conn, flow := range c.active {
-		if flow.AppID == id || (trusted && flow.AppID == "" && flow.Route == policy.Secondary) {
+		if flow.AppID == id || (trusted && flow.AppID == "" && (flow.Route == policy.Secondary || flow.Route == policy.Direct) && c.routeFlowLocked(flow.key()) != flow.Route) {
 			delete(c.active, conn)
 			conn.Close()
 		}
 	}
 }
 
-func (c *Client) applicationSnapshotLocked() ([]model.Application, []model.Application) {
+func (c *statusSnapshot) applicationList() ([]model.Application, []model.Application) {
 	apps := make([]model.Application, 0, len(c.apps))
 	pending := []model.Application{}
 	for _, a := range c.apps {
@@ -361,24 +440,9 @@ func (c *Client) applicationSnapshotLocked() ([]model.Application, []model.Appli
 		return apps[i].FirstSeen.Before(apps[j].FirstSeen)
 	})
 	for _, a := range apps {
-		if a.Decision == "pending" {
-			for target, o := range c.observed {
-				if _, seen := o.Sources[a.ID]; seen && policy.Approved(c.effectiveRules(), target) && time.Since(o.LastSeen) < 30*time.Minute {
-					a.Target = target
-					pending = append(pending, a)
-					break
-				}
-				if c.isDismissedLocked(target) || policy.Approved(c.effectiveRules(), target) {
-					continue
-				}
-				if o.Failed && time.Since(o.LastFailure) < 30*time.Minute {
-					if failure := o.Failures[a.ID]; failure != nil && failure.Failed && time.Since(failure.Last) < 30*time.Minute {
-						a.Target = target
-						pending = append(pending, a)
-						break
-					}
-				}
-			}
+		if target, ok := c.prompts[a.ID]; ok && a.Decision == "pending" {
+			a.Target = target
+			pending = append(pending, a)
 		}
 	}
 	return apps, pending
@@ -391,7 +455,7 @@ func (c *Client) isDismissedLocked(target string) bool {
 	}
 	return false
 }
-func (c *Client) requestsLocked() []model.Request {
+func (c *statusSnapshot) requestList() []model.Request {
 	requests := []model.Request{}
 	seen := map[string]bool{}
 	appendRequest := func(r model.Request) {
@@ -399,11 +463,11 @@ func (c *Client) requestsLocked() []model.Request {
 		if o != nil && !o.Recovered.IsZero() && !o.Failed {
 			return
 		}
-		recentLocal := o != nil && o.Failed && time.Since(o.LastFailure) < 30*time.Minute
+		recentLocal := o != nil && o.Failed && c.now.Sub(o.LastFailure) < events.Retention
 		if !r.DirectFailed && !recentLocal {
 			return
 		}
-		if seen[r.Target] || r.Dismissed || c.isDismissedLocked(r.Target) || policy.Approved(c.effectiveRules(), r.Target) {
+		if seen[r.Target] || r.Dismissed || c.hidden[r.Target] || c.approved[r.Target] {
 			return
 		}
 		seen[r.Target] = true
@@ -420,9 +484,9 @@ func (c *Client) requestsLocked() []model.Request {
 			failedSources := map[string]model.ApplicationInfo{}
 			r.Unknown = false
 			for id, failure := range o.Failures {
-				if failure.Failed && time.Since(failure.Last) < 30*time.Minute {
+				if failure.Failed && c.now.Sub(failure.Last) < events.Retention {
 					if app, ok := o.Sources[id]; ok {
-						failedSources[id] = app
+						failedSources[id] = app.ApplicationInfo
 					} else {
 						r.Unknown = true
 					}
@@ -467,27 +531,6 @@ func sourceList(sources map[string]model.ApplicationInfo) []model.ApplicationInf
 
 // Caller holds c.mu. Match exact IPs and domain boundaries using the routing
 // policy; applications merely visiting a similar address are not attributed.
-func (c *Client) ruleSourcesLocked(rules []string) map[string]model.RuleSources {
-	result := map[string]model.RuleSources{}
-	for _, rule := range rules {
-		sources := map[string]model.ApplicationInfo{}
-		observed, unknown := false, false
-		for target, traffic := range c.observed {
-			if !policy.Matches(rule, target) {
-				continue
-			}
-			observed = true
-			unknown = unknown || traffic.Unknown
-			for id, source := range traffic.Sources {
-				sources[id] = source
-			}
-		}
-		if observed {
-			result[rule] = model.RuleSources{Sources: sourceList(sources), Unknown: unknown}
-		}
-	}
-	return result
-}
 func groupRequests(requests []model.Request) []model.RequestGroup {
 	groups := []model.RequestGroup{}
 	indices := map[string]int{}
@@ -548,6 +591,9 @@ func (c *Client) directFailureLocked(target, appID string, now time.Time) {
 		}
 		f = &directFailureState{}
 		o.Failures[appID] = f
+	} else if now.Sub(f.Last) >= events.Retention {
+		// A packet can precede the first maintenance tick after wake.
+		f.Failed = false
 	}
 	recent := f.Times[:0]
 	for _, at := range f.Times {
@@ -560,10 +606,11 @@ func (c *Client) directFailureLocked(target, appID string, now time.Time) {
 		f.Times = f.Times[len(f.Times)-8:]
 	}
 	f.Last = now
-	o.LastFailure = now
+	o.LastSeen = now
 	if len(f.Times) < 2 {
 		return
 	}
+	o.LastFailure = now
 	f.Failed = true
 	o.Failed = true
 	if app, ok := c.apps[appID]; ok && app.Decision == "pending" {
@@ -574,24 +621,27 @@ func (c *Client) directFailureLocked(target, appID string, now time.Time) {
 	if _, err := policy.NormalizeRule(target); err != nil {
 		return
 	}
-	if len(c.pending) < 1000 {
+	if len(c.pending) < maxDiagnostics {
 		c.pending[target] = now
 	}
 	delete(c.resolved, target)
-	c.Events.DirectUnavailable(now, target, o.Sources[appID])
+	c.Events.DirectUnavailable(now, target, o.Sources[appID].ApplicationInfo)
 }
 func (c *Client) directRecovered(target, appID string, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed || c.config.Disabled {
+		return
+	}
 	o := c.observed[target]
 	if o == nil {
 		return
 	}
-	wasFailed := o.Failed
+	wasFailed := o.Failed && now.Sub(o.LastFailure) < events.Retention
 	delete(o.Failures, appID)
 	o.Failed = false
 	for _, f := range o.Failures {
-		if f.Failed && now.Sub(f.Last) < 30*time.Minute {
+		if f.Failed && now.Sub(f.Last) < events.Retention {
 			o.Failed = true
 			break
 		}
@@ -604,7 +654,7 @@ func (c *Client) directRecovered(target, appID string, now time.Time) {
 			c.resolved[target] = now
 		}
 	}
-	o.Recovered = now
+	o.Recovered, o.LastSeen = now, now
 	delete(c.pending, target)
 	delete(c.sent, target)
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,13 +31,38 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tcp.Close()
+	var deniedHits atomic.Int32
+	// A silent client timeout is insufficient: fail if any forbidden data
+	// reached either local target, even if the return path was interrupted.
+	record := func(b []byte) {
+		for _, v := range b {
+			if v == '!' {
+				deniedHits.Add(1)
+			}
+		}
+	}
 	go func() {
 		for {
 			conn, err := tcp.Accept()
 			if err != nil {
 				return
 			}
-			go func() { defer conn.Close(); io.Copy(conn, conn) }()
+			go func() {
+				defer conn.Close()
+				var buf [256]byte
+				for {
+					n, err := conn.Read(buf[:])
+					if n > 0 {
+						record(buf[:n])
+						if _, e := conn.Write(buf[:n]); e != nil {
+							return
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+			}()
 		}
 	}()
 	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -51,6 +77,7 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 			if err != nil {
 				return
 			}
+			record(b[:n])
 			udp.WriteTo(b[:n], peer)
 		}
 	}()
@@ -83,9 +110,14 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 	}
 	apply()
 	instance := server.instance
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	var flows []net.Conn
+	type endpoint struct {
+		client           *Runtime
+		network, address string
+	}
+	var endpoints []endpoint
 	open := func(id string) {
 		t.Helper()
 		for _, uuid := range []string{s.Devices[id].Secret, s.Devices[id].AppSecret} {
@@ -103,6 +135,7 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 				}
 				t.Cleanup(func() { conn.Close() })
 				flows = append(flows, conn)
+				endpoints = append(endpoints, endpoint{client, network, address})
 			}
 		}
 	}
@@ -132,7 +165,11 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	s.Devices["second"] = device("second")
+	account := store.Account{Account: model.Account{ID: "b", Status: "active", Rules: []string{"127.0.0.1"}}}
+	s.Accounts["b"] = account
+	b := device("second")
+	b.AccountID = "b"
+	s.Devices["second"] = b
 	apply()
 	if server.instance != instance {
 		t.Fatal("enrolling another device restarted active transport")
@@ -144,9 +181,102 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 		t.Fatal("unchanged state restarted transport")
 	}
 	probe("after no-op")
-	delete(s.Devices, "second")
-	apply()
-	if server.instance == instance {
-		t.Fatal("revocation did not cancel authenticated streams")
+
+	if t.Failed() {
+		return
+	}
+	// Keep the first four streams alive throughout. Re-provision the second
+	// device between independent policy transitions; never reopen A for it.
+	for step, stage := range []string{"disable app", "narrow address", "rotate", "expire", "revoke", "delete"} {
+		if step > 0 {
+			for _, conn := range flows[4:] {
+				conn.Close()
+			}
+			flows, endpoints = flows[:4], endpoints[:4]
+			b.Secret, b.AppSecret = secure.UUID(), secure.UUID()
+			s.Devices["second"] = b
+			s.Accounts["b"] = account
+			apply()
+			open("second")
+			probe("before " + stage)
+			if t.Failed() {
+				return
+			}
+		}
+		changed := b
+		switch stage {
+		case "disable app":
+			changed.AppSecret = ""
+		case "narrow address":
+			narrowed := account
+			narrowed.Rules = []string{"127.0.0.2"}
+			s.Accounts["b"] = narrowed
+		case "rotate":
+			changed.Secret, changed.AppSecret = secure.UUID(), secure.UUID()
+		case "expire":
+			changed.Expires = time.Now().Add(-time.Minute)
+		case "revoke":
+			changed.Revoked = true
+		}
+		if stage == "delete" {
+			delete(s.Devices, "second")
+		} else {
+			s.Devices["second"] = changed
+		}
+		apply()
+		var wg sync.WaitGroup
+		for i, ep := range endpoints {
+			allowed := i < 4 || (stage == "disable app" && i < 6) || (stage == "narrow address" && i >= 6)
+			for _, fresh := range []bool{false, true} {
+				wg.Go(func() {
+					conn := flows[i]
+					if fresh {
+						var err error
+						conn, err = ep.client.Dial(ctx, ep.network, ep.address)
+						if err != nil {
+							if allowed {
+								t.Errorf("%s flow %d fresh: %v", stage, i, err)
+							}
+							return
+						}
+						defer conn.Close()
+					}
+					if allowed {
+						if err := mediaRoundTrip(conn, "still-authorized", ep.network == "udp"); err != nil {
+							t.Errorf("%s flow %d fresh=%t: %v", stage, i, fresh, err)
+						}
+						return
+					}
+					timer := time.AfterFunc(4*time.Second, func() { conn.Close() })
+					_, err := conn.Write([]byte("!"))
+					if err == nil {
+						var buf [8]byte
+						var n int
+						n, err = conn.Read(buf[:])
+						if n != 0 {
+							t.Errorf("%s flow %d returned revoked bytes", stage, i)
+						}
+					}
+					if !timer.Stop() && !fresh {
+						t.Errorf("%s flow %d: existing session did not terminate", stage, i)
+					}
+				})
+			}
+		}
+		wg.Wait()
+		if deniedHits.Load() != 0 {
+			t.Fatalf("%s: revoked data reached a target", stage)
+		}
+		if server.instance != instance {
+			t.Fatalf("%s restarted unrelated sessions", stage)
+		}
+		if t.Failed() {
+			return
+		}
+		t.Logf("%s: verified all eight original and eight fresh paths", stage)
+	}
+	// A failed replacement must never leave the old credentials enabled.
+	if err := server.Apply(obj{"inbounds": "invalid"}); err == nil || server.instance != nil {
+		t.Fatal("failed update retained the previous server")
 	}
 }

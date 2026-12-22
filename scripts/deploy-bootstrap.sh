@@ -11,12 +11,12 @@ trap 'exit 143' TERM
 if [[ ${2:-} == --root-input ]]; then
   [[ $(id -u) == 0 ]] || { echo 'Root stage requires sudo.' >&2; exit 1; }
   mapfile -t values
-  [[ ${#values[@]} == 3 ]] || { echo 'Invalid bootstrap input.' >&2; exit 1; }
+  [[ ${#values[@]} == 4 ]] || { echo 'Invalid bootstrap input.' >&2; exit 1; }
 else
   [[ -f "$work/input" && ! -L "$work/input" ]] || { echo 'Missing protected input.' >&2; exit 1; }
   mapfile -t values < "$work/input"
   rm -f -- "$work/input"
-  [[ ${#values[@]} == 4 ]] || { echo 'Invalid bootstrap input.' >&2; exit 1; }
+  [[ ${#values[@]} == 5 ]] || { echo 'Invalid bootstrap input.' >&2; exit 1; }
   if [[ $(id -u) != 0 ]]; then
     # Authenticate separately. Neither NOPASSWD nor a cached sudo timestamp can
     # send an unread password into bootstrap/apt/Python stdin.
@@ -56,7 +56,7 @@ if [[ "$archive" == source.tar.gz ]]; then
 else
   unzip -q "$work/$archive" -d "$build_work/source"
 fi
-# Only host, port and admin password go to Python through a pipe. No SSH secret,
+# Only host, port, admin password and publication mode reach Python. No SSH secret,
 # descriptor referring to a deleted disk file, or inherited credential stdin.
 printf '%s\n' "${values[@]}" | python3 "$build_work/source/scripts/deploy-remote.py" --stdin
 unset values

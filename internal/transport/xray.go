@@ -25,6 +25,7 @@ type obj = map[string]any
 type Runtime struct {
 	mu       sync.RWMutex
 	instance *core.Instance
+	sessions *sessionDispatcher
 	cancel   context.CancelFunc
 	config   *core.Config
 }
@@ -44,6 +45,14 @@ func parseConfig(config obj) (*core.Config, error) {
 	return core.LoadConfig("json", bytes.NewReader(raw))
 }
 
+// Ready reports Xray lifecycle state without opening a connection or
+// provisioning a probe user. An authenticated round trip is a separate test.
+func (r *Runtime) Ready() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.instance != nil && r.instance.IsRunning()
+}
+
 func (r *Runtime) Apply(config obj) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -52,7 +61,7 @@ func (r *Runtime) Apply(config obj) error {
 		r.closeLocked()
 		return e
 	}
-	if r.instance != nil {
+	if r.instance != nil && r.instance.IsRunning() {
 		if proto.Equal(r.config, parsed) {
 			return nil
 		}
@@ -65,7 +74,7 @@ func (r *Runtime) Apply(config obj) error {
 	// Closing listeners alone leaves accepted XHTTP streams running. Cancel
 	// the instance's inbound contexts as well when access/policy changes.
 	ctx, cancel := context.WithCancel(context.Background())
-	v, e := core.NewWithContext(ctx, parsed)
+	v, sessions, e := newInstance(ctx, parsed)
 	if e != nil {
 		cancel()
 		return e
@@ -76,6 +85,7 @@ func (r *Runtime) Apply(config obj) error {
 		return e
 	}
 	r.instance = v
+	r.sessions = sessions
 	r.cancel = cancel
 	r.config = parsed
 	return nil
@@ -88,6 +98,7 @@ func (r *Runtime) Close() error {
 
 func (r *Runtime) closeLocked() error {
 	r.config = nil
+	r.sessions = nil
 	if r.cancel != nil {
 		r.cancel()
 		r.cancel = nil
@@ -123,16 +134,43 @@ func (r *Runtime) Dial(ctx context.Context, network, address string) (net.Conn, 
 // The stock Xray dialer logs and ignores controller errors. An alternative
 // dialer is necessary so a failed Android protect()/interface bind is fatal.
 type Dialer struct {
-	Control    func(string, string, syscall.RawConn) error
+	Control    socketControl
 	PublicOnly bool
 	Deny       []netip.Prefix
-	Resolver   *net.Resolver
+	Resolver   *DirectDNS
 }
 
 func (d *Dialer) DestIpAddress() xnet.IP { return nil }
 func (d *Dialer) Dial(ctx context.Context, _ xnet.Address, dest xnet.Destination, _ *internet.SocketConfig) (net.Conn, error) {
 	return d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
 }
+
+// DialWhile rechecks a direct flow's authorization for each new DNS and
+// data socket. A policy change during resolution must stop even a retry.
+func (d Dialer) DialWhile(ctx context.Context, network, address string, current func() bool) (net.Conn, error) {
+	d.Control = guardedControl(current, d.Control)
+	if d.Resolver != nil {
+		r := *d.Resolver
+		r.control = guardedControl(current, r.control)
+		d.Resolver = &r
+	}
+	return d.DialContext(ctx, network, address)
+}
+
+type socketControl = func(string, string, syscall.RawConn) error
+
+func guardedControl(current func() bool, control socketControl) socketControl {
+	return func(network, address string, conn syscall.RawConn) error {
+		if !current() {
+			return context.Canceled
+		}
+		if control != nil {
+			return control(network, address, conn)
+		}
+		return nil
+	}
+}
+
 func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -140,15 +178,15 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	if e != nil {
 		return nil, e
 	}
-	resolver := d.Resolver
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
 	var ips []netip.Addr
 	if ip, e := netip.ParseAddr(host); e == nil {
 		ips = []netip.Addr{ip}
 	} else {
-		ips, e = resolver.LookupNetIP(ctx, "ip", host)
+		if d.Resolver != nil {
+			ips, e = d.Resolver.LookupNetIP(ctx, "ip", host)
+		} else {
+			ips, e = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
 		if e != nil {
 			return nil, e
 		}

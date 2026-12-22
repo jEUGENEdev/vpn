@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -33,40 +34,85 @@ type Protector interface {
 	CloseTunnel() error
 }
 
+// Serialize changes to the native session. Readers only load an already
+// published session; they never queue behind package scans or TUN callbacks.
 var mu sync.Mutex
-var current *session
+var current atomic.Pointer[session]
+var starting *session // guarded by mu, unpublished until the control UI is ready
+
+type packetStack interface {
+	Name() (string, error)
+	Close()
+}
+
+type stackStarter func(*client.Client, context.Context, tun.Options) (packetStack, error)
 
 type session struct {
-	cancel context.CancelFunc
-	c      *client.Client
-	t      interface{ Close() }
-	h      *http.Server
-	url    string
-	ctx    context.Context
-	p      Protector
-	scope  string
+	cancel          context.CancelFunc
+	c               *client.Client
+	t               packetStack
+	h               *http.Server
+	url             string
+	ctx             context.Context
+	p               Protector
+	scope           string
+	startStack      stackStarter
+	wake            chan struct{}
+	consentRequired atomic.Bool
+	attempts        atomic.Uint64
+	protector       *atomic.Pointer[Protector]
 }
 
 func Start(dir string, p Protector) (string, error) {
+	return start(dir, p, func(c *client.Client, ctx context.Context, options tun.Options) (packetStack, error) {
+		return c.StartTunnel(ctx, options)
+	})
+}
+
+func start(dir string, p Protector, stack stackStarter) (string, error) {
 	mu.Lock()
 	defer mu.Unlock()
-	if current != nil {
-		// The control UI survives a failed establish(). Retry the saved mode
-		// after the Activity obtains consent; a live HTTP server is not a TUN.
-		// RetryNetwork records failures for that same UI and is a no-op when
-		// the mode is already applied. Never turn an explicitly disabled VPN on.
-		if err := current.c.RetryNetwork(); err != nil {
-			current.c.SetNetworkError(err)
-		}
-		return current.url, nil
-	}
 	if p == nil {
 		return "", errors.New("VPN service is required")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if current := current.Load(); current != nil {
+		// A foreground launch after explicit consent can unblock the same UI.
+		current.consentRequired.Store(false)
+		if current.c != nil {
+			current.retry()
+		}
+		return current.url, nil
+	}
+	if starting != nil {
+		return "", errors.New("VPN service is starting")
+	}
+	ctx, cancelContext := context.WithCancel(context.Background())
+	// The global dialer must not retain the JNI service after Stop.
+	var protector atomic.Pointer[Protector]
+	protector.Store(&p)
+	cancel := func() { protector.Store(nil); cancelContext() }
+	s := &session{ctx: ctx, cancel: cancel, p: p, protector: &protector, startStack: stack, wake: make(chan struct{}, 1)}
+	starting = s
+	err := s.open(dir)
+	go s.recover(dir)
+	if err != nil {
+		s.schedule()
+	}
+	return s.url, err
+}
+
+// Called under mu until the control server is published. A failure before
+// publication is retried by the same worker as a partial startup.
+func (s *session) open(dir string) error {
+	p := s.p
+	protector := s.protector
 	control := func(network, address string, raw syscall.RawConn) error {
+		owner := protector.Load()
+		if owner == nil {
+			return errors.New("VPN service stopped")
+		}
 		ok := false
-		if e := raw.Control(func(fd uintptr) { ok = p.Protect(int64(fd)) }); e != nil {
+		if e := raw.Control(func(fd uintptr) { ok = (*owner).Protect(int64(fd)) }); e != nil {
 			return e
 		}
 		if !ok {
@@ -79,9 +125,14 @@ func Start(dir string, p Protector) (string, error) {
 	transport.InstallDialer(d)
 	c, e := client.New(filepath.Join(dir, "core"), d)
 	if e != nil {
-		cancel()
-		return "", e
+		return e
 	}
+	ln, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		c.Close()
+		return e
+	}
+	s.c = c
 	c.SetDeviceName(p.DeviceName())
 	c.SetOwnerLookup(func(ctx context.Context, network string, source, dest netip.AddrPort) (model.ApplicationInfo, error) {
 		raw := p.ResolveApplication(network, source.Addr().String(), int64(source.Port()), dest.Addr().String(), int64(dest.Port()))
@@ -93,39 +144,20 @@ func Start(dir string, p Protector) (string, error) {
 	})
 	// An unavailable catalogue must not take away the recovery UI. Persisted
 	// grants still scope the TUN and Android revalidates each package identity.
-	catalogueError := updateApplications(c, p)
-	s := &session{cancel: cancel, c: c, ctx: ctx, p: p}
-	// Off keeps the UI alive. A local forwarding interface is retained only
-	// when Android lockdown requires it, including after a service restart.
-	if e = s.Apply(c.VPNEnabled()); e != nil {
-		// Android retains a duplicate TUN descriptor, keeping traffic captured
-		// even if the native packet stack fails. The UI remains available.
-		c.SetNetworkError(e)
-	}
-	if catalogueError != nil {
-		c.SetNetworkError(fmt.Errorf("каталог приложений Android: %w", catalogueError))
-	}
-	if p.CheckDisable() != nil {
-		c.SetGuard(true)
-	}
+	_ = updateApplications(c, p)
+	// The UI remains available even when native startup is incomplete.
+	// applyScope records the failure and requests recovery.
+	_ = s.Apply(c.VPNEnabled())
 	c.SetNetworkController(s)
-	ln, e := net.Listen("tcp", "127.0.0.1:0")
-	if e != nil {
-		c.Close()
-		if s.t != nil {
-			s.t.Close()
-		}
-		cancel()
-		return "", e
-	}
 	token := secure.Token()
 	h := &http.Server{Handler: c.Handler(token, ui.Handler("client")), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 30 * time.Second}
 	url := fmt.Sprintf("http://%s/#token=%s", ln.Addr(), token)
 	s.h, s.url = h, url
-	current = s
 	go h.Serve(ln)
-	go c.Run(ctx)
-	return url, nil
+	starting = nil
+	current.Store(s)
+	go c.Run(s.ctx)
+	return nil
 }
 
 // Lockdown does not veto explicit off: keep the local packet interface and
@@ -134,17 +166,31 @@ func (s *session) Check(enabled bool) error { return nil }
 
 func (s *session) Apply(enabled bool) error {
 	all, apps := s.c.ApplicationScope()
-	return s.applyScope(enabled, all, apps)
+	err := s.applyScope(enabled, all, apps)
+	// Disarm a pending timer on OFF, or resume a suspended catalogue
+	// refresh when the user turns protection back on.
+	s.schedule()
+	return err
 }
 
 func (s *session) ApplyApplicationScope(all bool, apps []model.ApplicationInfo) error {
 	return s.applyScope(s.c.VPNEnabled(), all, apps)
 }
 
-func (s *session) applyScope(enabled, all bool, apps []model.ApplicationInfo) error {
+func (s *session) applyScope(enabled, all bool, apps []model.ApplicationInfo) (err error) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	defer func() {
+		if err != nil {
+			s.c.SetNetworkError(err)
+			s.schedule()
+		}
+	}()
 	lockdown := s.p.CheckDisable() != nil
 	s.c.SetGuard(lockdown)
 	if !enabled && !lockdown {
+		s.consentRequired.Store(false)
 		if s.t != nil {
 			s.t.Close()
 			s.t = nil
@@ -166,18 +212,26 @@ func (s *session) applyScope(enabled, all bool, apps []model.ApplicationInfo) er
 	if s.t != nil && s.scope == key {
 		return nil
 	}
+	if s.consentRequired.Load() {
+		return errConsentRequired
+	}
 	// Android replaces the interface atomically; never release the old retained
 	// descriptor before establish succeeds. Failed startup retains the new one.
+	s.attempts.Add(1)
 	fd, err := s.p.OpenTunnel(all, string(raw))
 	if err != nil {
 		// establish may have succeeded before duplicating its descriptor failed.
 		// Do not reuse a possibly obsolete stack on the next policy retry.
 		s.scope = ""
-		s.c.SetNetworkError(err)
+		s.c.SetTunnel(false)
 		return err
 	}
 	if fd < 1 {
-		return errors.New("Android не разрешил VPN; откройте приложение и подтвердите подключение")
+		// establish() returned null: never call prepare() in the background.
+		s.consentRequired.Store(true)
+		s.c.SetTunnel(false)
+		s.scope = ""
+		return errConsentRequired
 	}
 	s.c.NetworkScopeChanged()
 	if s.t != nil {
@@ -185,7 +239,7 @@ func (s *session) applyScope(enabled, all bool, apps []model.ApplicationInfo) er
 		s.t = nil
 	}
 	// Ownership transfers to StartTunnel (including its failure paths).
-	t, err := s.c.StartTunnel(s.ctx, tun.Options{Name: "linevpn", FileDescriptor: int(fd), AutoRoute: false, EXP_ExternalConfiguration: true})
+	t, err := s.startStack(s.c, s.ctx, tun.Options{Name: "linevpn", FileDescriptor: int(fd), AutoRoute: false, EXP_ExternalConfiguration: true})
 	if err != nil {
 		return err
 	}
@@ -199,10 +253,10 @@ func (s *session) applyScope(enabled, all bool, apps []model.ApplicationInfo) er
 		err = s.p.WaitTunnelReady(name)
 	}
 	if err != nil {
-		s.c.SetNetworkError(err)
 		return err // Retain the new tunnel with the previous, restrictive policy.
 	}
 	s.scope = key
+	s.c.SetTunnel(true)
 	return nil
 }
 
@@ -244,55 +298,84 @@ func updateApplications(c *client.Client, p Protector) error {
 func RefreshApplications() error {
 	mu.Lock()
 	defer mu.Unlock()
+	current := current.Load()
 	if current == nil {
 		return nil
 	}
-	return updateApplications(current.c, current.p)
-}
-func URL() string {
-	mu.Lock()
-	defer mu.Unlock()
-	if current == nil {
-		return ""
+	err := updateApplications(current.c, current.p)
+	if err != nil {
+		current.schedule()
 	}
-	return current.url
+	return err
 }
+
+func URL() string {
+	if s := current.Load(); s != nil {
+		return s.url
+	}
+	return ""
+}
+
 func Status() string {
-	mu.Lock()
-	defer mu.Unlock()
+	current := current.Load()
 	if current == nil {
 		return "stopped"
 	}
+	if current.consentRequired.Load() {
+		return "permission_required"
+	}
 	return "running"
 }
+
 func Stop() {
 	mu.Lock()
 	defer mu.Unlock()
-	if current == nil {
+	s := current.Swap(nil)
+	if s == nil {
+		if starting != nil {
+			starting.cancel()
+			starting = nil
+		}
 		return
 	}
-	current.cancel()
-	current.h.Close()
-	current.c.Close()
-	if current.t != nil {
-		current.t.Close()
+	s.cancel()
+	s.h.Close()
+	s.c.Close()
+	if s.t != nil {
+		s.t.Close()
 	}
-	current = nil
 }
 
+// Snapshot is for full diagnostics, never the foreground service monitor.
 func Snapshot() string {
-	mu.Lock()
-	defer mu.Unlock()
-	if current == nil {
+	s := current.Load()
+	if s == nil {
 		return `{"status":"stopped"}`
 	}
-	raw, _ := json.Marshal(current.c.State())
+	raw, _ := json.Marshal(s.c.State())
 	return string(raw)
 }
+
 func SetGuard(enabled bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	if current != nil {
-		current.c.SetGuard(enabled)
+	if s := current.Load(); s != nil {
+		s.c.SetGuard(enabled)
 	}
+}
+
+func NotificationSnapshot(guard bool, after int64) string {
+	s := current.Load()
+	if s == nil {
+		return `{"status":"stopped"}`
+	}
+	snapshot := s.c.Notifications(guard, after)
+	if s.consentRequired.Load() && snapshot.VPNEnabled {
+		snapshot.Status = "permission_required"
+	}
+	raw, _ := json.Marshal(snapshot)
+	return string(raw)
+}
+
+func NotificationsCurrent(version int64) bool {
+	s := current.Load()
+	return s != nil && s.c.NotificationsCurrent(version) && current.Load() == s
 }

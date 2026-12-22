@@ -48,6 +48,8 @@ h1, h2, h3, p { overflow-wrap: anywhere; }
 h1, h2, h3 { line-height: 1.2; }
 h1, h2 { letter-spacing: -.025em; text-wrap: balance; }
 p { margin-block: 8px 0; }
+#limited-status { max-width: 640px; margin: 12vh auto; }
+#limited-heading { margin-block: 16px; }
 .shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; min-height: 100dvh; max-width: 1760px; margin-inline: auto; }
 .sidebar { position: sticky; top: 0; height: 100vh; height: 100dvh; overflow-y: auto; background: var(--card); padding: 32px 20px; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; max-width: 100%; min-height: 44px; font-size: 1.875rem; font-weight: 800; letter-spacing: -.05em; width: fit-content; overflow-wrap: anywhere; }
@@ -276,6 +278,8 @@ dialog p { font-size: .9375rem; color: var(--muted); line-height: 1.65; }
 .header-controls .chip { white-space: normal; max-width: 240px; overflow-wrap: anywhere; }
 .vpn-mode-note { padding: 16px 20px; border: 1px solid #e3aa3b; background: #fff4d9; color: #674414; border-radius: 16px; }
 .dark .vpn-mode-note { background: #453925; color: #ffdda1; border-color: #776139; }
+#network-status[hidden] + p { margin: 0; }
+#vpn-retry { margin-top: 12px; }
 .profile-update { margin-top: 20px; }
 .key-saved { display: flex; align-items: center; gap: 12px; margin: 20px 0; }
 .key-saved input { width: 44px; height: 44px; flex: none; }

@@ -21,9 +21,7 @@ function renderActivity() {
       const source = event.source;
       const origin = source ? 'Источник: ' + source.name : event.target ? 'Приложение-источник не определено' : 'Событие службы VPN';
       setText(item.querySelector('strong'), event.title);
-      // Native notifications receive the full message. In the UI the context
-      // has its own fields, keeping paths selectable and searchable on mobile.
-      setText(item.querySelector('.event-message'), event.message.split('\nАдрес: ')[0]);
+      setText(item.querySelector('.event-message'), event.message);
       setText(item.querySelector('.event-target'), event.target ? 'Адрес: ' + event.target : '');
       item.querySelector('.event-target').hidden = !event.target;
       setText(item.querySelector('.event-source'), origin);

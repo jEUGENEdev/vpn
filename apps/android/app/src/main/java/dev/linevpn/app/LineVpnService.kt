@@ -16,13 +16,28 @@ import android.content.pm.ServiceInfo
 import mobile.Mobile
 import mobile.Protector
 import org.json.JSONObject
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class LineVpnService : VpnService() {
-    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    // Go has one process-wide session. Queue the previous instance's teardown
+    // before a replacement can start. Do not join the worker from Android.
+    companion object {
+        const val ACTION_CONSENT = "dev.linevpn.app.CONSENT"
+        private val worker = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+    }
+    private var monitoring: ScheduledFuture<*>? = null
+    private val waiting = AtomicReference<CountDownLatch?>()
+    private val refreshQueued = AtomicBoolean()
+    private var cleanupQueued = false
     private val main = Handler(Looper.getMainLooper())
-    @Volatile private var starting = false
+    private var starting = false
     @Volatile private var destroyed = false
-    private var lastFailure = 0L
+    @Volatile private var revoked = false
     private val tunnelLock = Any()
     private var retainedTunnel: ParcelFileDescriptor? = null
     private fun releaseTunnel() = synchronized(tunnelLock) {
@@ -33,47 +48,105 @@ class LineVpnService : VpnService() {
     private val packagesChanged = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (destroyed || intent.getBooleanExtra(Intent.EXTRA_REPLACING, false) && intent.action == Intent.ACTION_PACKAGE_REMOVED) return
+            if (!refreshQueued.compareAndSet(false, true)) return
             worker.execute {
+                refreshQueued.set(false)
                 if (!destroyed) try { Mobile.refreshApplications() }
-                catch (e: Exception) {
-                    android.util.Log.e("LineVPN", "Application scope update failed", e)
-                    NativeNotifications.show(this@LineVpnService, "outage", "Не удалось обновить список приложений", "Откройте приложение и повторите запуск VPN.")
+                catch (_: Exception) {
+                    if (destroyed) return@execute
+                    android.util.Log.e("LineVPN", "Application scope update failed")
+                    NativeNotifications.show(this@LineVpnService, NativeNotifications.Notice.CATALOGUE) { !destroyed }
                 }
             }
         }
     }
-    private val seenEvents = linkedSetOf<String>()
-    private val monitor = object : Runnable { override fun run() {
+    // Worker only. Read without consuming. Advance the cursor only after
+    // Android accepts a notification or its normal rate limit applies.
+    private var lastEvent = 0L
+    private var lastText = ""
+    private var lastVersion = 0L
+    private var published = ""
+
+    private fun publishControlURL(url: String) {
+        if (url == published) return
+        published = url
+        main.post { if (!destroyed) ControlUI.publish(url) }
+    }
+
+
+    private fun monitor() {
         if (destroyed) return
         try {
-            Mobile.setGuard(isLockdownEnabled)
-            val snapshot = JSONObject(Mobile.snapshot())
-            val status = snapshot.optString("status")
-            val events = snapshot.optJSONArray("events")
-            if (events != null) for (i in 0 until events.length()) {
-                val e = events.getJSONObject(i)
-                val id = e.getString("at") + ":" + e.getString("id")
-                if (seenEvents.add(id)) { NativeNotifications.show(this@LineVpnService, e.getString("kind"), e.getString("title"), e.getString("message")); if (seenEvents.size > 300) seenEvents.remove(seenEvents.first()) }
+            val snapshot = JSONObject(Mobile.notificationSnapshot(isLockdownEnabled, lastEvent))
+            val version = snapshot.optLong("version")
+            fun current() = !destroyed && Mobile.notificationsCurrent(version) && !destroyed
+            if (version == 0L) {
+                val text = "Служба VPN недоступна. Повторяем запуск автоматически."
+                if (!destroyed && text != lastText) {
+                    getSystemService(NotificationManager::class.java).notify(1, notification(text))
+                    lastText = text
+                }
+                return
             }
+            if (!current()) return
+            val manager = getSystemService(NotificationManager::class.java)
+            if (lastVersion != version) {
+                NativeNotifications.clear(manager)
+                if (lastVersion != 0L) getSharedPreferences("notices", 0).edit().clear().apply()
+                lastVersion = version
+            }
+            val status = snapshot.getString("status")
+            publishControlURL(if (status == "permission_required") "" else Mobile.url())
+            val lockdown = snapshot.getBoolean("guard")
             val text = when {
                 status == "system_blocked" -> "Android блокирует интернет: не удалось запустить прямой режим. Откройте приложение."
                 status == "stopped" -> "Служба VPN остановлена. Защита при остановке зависит от блокировки без VPN в Android."
-                status == "network_error" -> "Ошибка сети. Откройте приложение для повтора или ручного выключения VPN."
+                status == "permission_required" -> "Для подключения откройте «Сеть» и подтвердите разрешение Android."
+                status == "network_error" && snapshot.optBoolean("vpn_enabled") -> "Не удалось запустить VPN. Повторяем подключение автоматически."
+                status == "network_error" -> "Не удалось выключить VPN. Откройте «Сеть» и повторите выключение."
                 snapshot.optBoolean("power_transition") -> "Переключаем VPN и сетевые настройки…"
                 !snapshot.optBoolean("vpn_enabled", true) -> "VPN выключен. Трафик идёт напрямую."
+                status == "auth_required" -> "Доступ к VPN отозван или истёк. Откройте приложение и войдите снова."
                 snapshot.optBoolean("partial_outage") -> "Сбой части VPN-соединений. Прямое подключение для них запрещено."
                 snapshot.optBoolean("protection_blocked") -> "VPN недоступен. Защищённые соединения ожидают восстановления."
                 snapshot.optBoolean("sync_pending") -> "Не удалось обновить правила. Работающие VPN-соединения сохранены."
-                else -> NativeNotifications.coverageText(isLockdownEnabled, snapshot.optString("traffic_mode", "selective"))
+                snapshot.optBoolean("catalogue_pending") -> "VPN работает. Повторяем загрузку списка приложений."
+                else -> NativeNotifications.coverageText(lockdown, snapshot.optString("traffic_mode", "selective"))
             }
 
-            getSystemService(NotificationManager::class.java).notify(1, notification(text))
-        } catch (_: Exception) { }
-        main.postDelayed(this, 5000)
-    }}
+            if (lastText != text) {
+                val n = notification(text)
+                if (!current()) return
+                try {
+                    manager.notify(1, n)
+                    lastText = text
+                } catch (_: SecurityException) {
+                    // A permission change must not prevent skipping opted-out events.
+                }
+            }
+            val events = snapshot.optJSONArray("events") ?: return
+            for (i in 0 until events.length()) {
+                val event = events.getJSONObject(i)
+                val id = event.getLong("id")
+                if (id <= lastEvent) continue
+                val kind = event.getString("kind")
+                // Late delivery must never claim recovery while protection is
+                // blocked, or ask for login after reauthentication.
+                val relevant = !snapshot.optBoolean("power_transition") && snapshot.getBoolean("vpn_enabled") &&
+                    (kind == "revoked") == (status == "auth_required") &&
+                    (kind != "recovered" || status == "ready" && !snapshot.getBoolean("protection_blocked"))
+                val notice = NativeNotifications.event(kind)
+                if (relevant && notice != null && (!current() || !NativeNotifications.show(this, notice, ::current))) return
+                lastEvent = id
+            }
+        } catch (_: Exception) {
+            // Fixed delay must survive transient Android/JNI failures. Never log the payload.
+            if (!destroyed) android.util.Log.w("LineVPN", "Notification update failed")
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        main.post(monitor)
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel("protection", "Состояние защиты", NotificationManager.IMPORTANCE_LOW))
         manager.createNotificationChannel(NotificationChannel("events", "Сбои и предложения", NotificationManager.IMPORTANCE_DEFAULT))
@@ -81,6 +154,7 @@ class LineVpnService : VpnService() {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
             addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(packagesChanged, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -88,17 +162,20 @@ class LineVpnService : VpnService() {
     }
     private fun notification(text: String): Notification {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        return Notification.Builder(this, "protection").setSmallIcon(R.drawable.ic_line).setContentTitle("Сеть").setContentText(text).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build()
+        return Notification.Builder(this, "protection").setSmallIcon(R.drawable.ic_line).setContentTitle("Сеть").setContentText(text).setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build()
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (destroyed) return START_NOT_STICKY
-        val n = notification("Запускаем VPN. Защищённые соединения ждут VPN.")
-        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
+        if (monitoring == null) {
+            val n = notification("Запускаем службу. Проверяем состояние VPN.")
+            if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
+        } else if (intent?.action != ACTION_CONSENT) return START_STICKY
         if (starting) return START_STICKY
         starting = true
         worker.execute {
+            if (destroyed) return@execute
             try {
-                Mobile.start(filesDir.absolutePath, object : Protector {
+                Mobile.start(filesDir.absolutePath, platformProtector(object : Protector {
                     override fun checkDisable() {
                         if (isLockdownEnabled) throw IllegalStateException("Сначала отключите «Блокировать соединения без VPN» в системных настройках VPN. Android иначе заблокирует интернет.")
                     }
@@ -112,23 +189,27 @@ class LineVpnService : VpnService() {
                             .addRoute("0.0.0.0", 0).addRoute("::", 0).addDnsServer("172.29.255.2")
                             .setBlocking(true)
                         applicationResolver.applyScope(builder, all, applications)
-                        val descriptor = builder.establish() ?: throw IllegalStateException("Android не разрешил VPN. Откройте «Сеть» и подтвердите подключение. Если выбрана «Постоянная VPN» другого приложения, сначала отключите её в настройках Android.")
+                        check(!destroyed) { "VPN service stopped" }
+                        val descriptor = builder.establish() ?: return@synchronized -1L
                         // Keep the interface alive if Go fails to start its packet stack.
                         // Only explicit off (without lockdown) releases the retained FD.
                         val previous = retainedTunnel
                         retainedTunnel = descriptor
-                        try { previous?.close() } catch (e: Exception) {
-                            android.util.Log.w("LineVPN", "Previous tunnel descriptor close failed", e)
+                        try { previous?.close() } catch (_: Exception) {
+                            android.util.Log.w("LineVPN", "Previous tunnel descriptor close failed")
                         }
                         // establish() has already replaced the old interface.
                         // Duplication failure must retain the NEW interface too.
-                        ParcelFileDescriptor.dup(descriptor.fileDescriptor).detachFd().toLong()
+                        ParcelFileDescriptor.dup(descriptor.fileDescriptor).use {
+                            check(it.fd > 0) { "Android не выдал дескриптор VPN" }
+                            it.detachFd().toLong()
+                        }
                         }
                     }
                     override fun closeTunnel() { releaseTunnel() }
                     override fun waitTunnelReady(name: String) {
                         val connectivity = getSystemService(ConnectivityManager::class.java)
-                        val ready = java.util.concurrent.CountDownLatch(1)
+                        val ready = CountDownLatch(1)
                         val callback = object : ConnectivityManager.NetworkCallback() {
                             override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
                                 // Android sends this after onAvailable, when routes/UID
@@ -140,14 +221,18 @@ class LineVpnService : VpnService() {
                         val request = NetworkRequest.Builder()
                             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                             .addTransportType(NetworkCapabilities.TRANSPORT_VPN).build()
-                        // Default Connectivity callback thread is independent of the
-                        // main thread, which may currently be waiting on Go's lock.
-                        connectivity.registerNetworkCallback(request, callback)
+                        // onRevoke may arrive on a Binder thread. A shutdown
+                        // wakeup is cancellation, never evidence of readiness.
+                        waiting.set(ready)
                         try {
-                            check(ready.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                                "Android не подтвердил применение VPN-сети; разрешение не сохранено"
-                            }
-                        } finally { connectivity.unregisterNetworkCallback(callback) }
+                            check(!destroyed) { "VPN service stopped" }
+                            connectivity.registerNetworkCallback(request, callback)
+                            try {
+                                check(ready.await(10, TimeUnit.SECONDS) && !destroyed) {
+                                    "Android не подтвердил применение VPN-сети; разрешение не сохранено"
+                                }
+                            } finally { connectivity.unregisterNetworkCallback(callback) }
+                        } finally { waiting.compareAndSet(ready, null) }
                     }
                     override fun deviceName(): String {
                         val model = Build.MODEL?.trim().orEmpty()
@@ -155,24 +240,60 @@ class LineVpnService : VpnService() {
                         val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
                         return if (manufacturer.isBlank() || manufacturer.equals("unknown", true) || model.startsWith(manufacturer, true)) model else "$manufacturer $model"
                     }
-                    override fun protect(fd: Long): Boolean = this@LineVpnService.protect(fd.toInt())
+                    override fun protect(fd: Long): Boolean = !destroyed && this@LineVpnService.protect(fd.toInt())
                     override fun resolveApplication(network: String, source: String, sourcePort: Long, destination: String, destinationPort: Long): String = applicationResolver.resolve(network, source, sourcePort, destination, destinationPort)
-                })
-                if (destroyed) { Mobile.stop(); return@execute }
-                getSystemService(NotificationManager::class.java).notify(1, notification("Служба запущена. Проверяем выбранный режим VPN."))
-            } catch (e: Exception) {
-                android.util.Log.e("LineVPN", "Native service startup failed", e)
-                Mobile.stop()
-                getSystemService(NotificationManager::class.java).notify(1, notification("Сбой службы VPN. Проверьте блокировку без VPN в Android и повторите запуск."))
-                val now = System.currentTimeMillis()
-                if (now - lastFailure > 15 * 60 * 1000L) { lastFailure = now; NativeNotifications.show(this, "outage", "VPN не запущен", "Не удалось запустить службу. Для защиты при остановке приложения нужна системная блокировка без VPN.") }
-                if (!destroyed) main.postDelayed({ if (!destroyed) { starting = false; startForegroundService(Intent(this, LineVpnService::class.java)) } }, 15000)
-            } finally { starting = false }
+                }))
+            } catch (_: Exception) {
+                // The same Go worker recovers failures before and after the
+                // control server starts. Never schedule a second service.
+                if (!destroyed) android.util.Log.w("LineVPN", "Native service startup pending")
+            } finally {
+                if (!destroyed) main.post { starting = false }
+            }
+            // The first scheduled poll runs immediately. Refresh consent
+            // changes on an existing service without starting a second poller.
+            if (!destroyed && lastVersion != 0L) monitor()
+        }
+        if (monitoring == null) {
+            monitoring = worker.scheduleWithFixedDelay(::monitor, 0, 5, TimeUnit.SECONDS)
         }
         return START_STICKY
     }
-    override fun onRevoke() { destroyed = true; main.removeCallbacksAndMessages(null); NativeNotifications.show(this, "outage", "Разрешение VPN отозвано", "Android отключил туннель «Сети». Возможно, выбран другой VPN. Для возврата откройте «Сеть» и подтвердите подключение."); Mobile.stop(); releaseTunnel(); stopSelf() }
-    override fun onDestroy() { destroyed = true; unregisterReceiver(packagesChanged); main.removeCallbacksAndMessages(null); Mobile.stop(); releaseTunnel(); worker.shutdown(); super.onDestroy() }
+
+    private fun cancelWait() {
+        destroyed = true
+        waiting.get()?.countDown()
+    }
+
+    // Only the main looper schedules cleanup. It does not enter Go or wait
+    // for Builder.establish, a package scan, or a retained descriptor.
+    private fun shutdown() {
+        if (cleanupQueued) return
+        cleanupQueued = true
+        main.removeCallbacksAndMessages(null)
+        monitoring?.cancel(false)
+        ControlUI.publish("")
+        worker.execute {
+            try { Mobile.stop() } finally { releaseTunnel() }
+            NativeNotifications.clear(getSystemService(NotificationManager::class.java))
+            if (revoked) NativeNotifications.show(applicationContext, NativeNotifications.Notice.PERMISSION)
+        }
+    }
+
+    override fun onRevoke() {
+        revoked = true
+        cancelWait()
+        main.postAtFrontOfQueue {
+            shutdown()
+            stopSelf()
+        }
+    }
+    override fun onDestroy() {
+        cancelWait()
+        shutdown()
+        unregisterReceiver(packagesChanged)
+        super.onDestroy()
+    }
 }
 
 object NativeNotifications {
@@ -182,14 +303,47 @@ object NativeNotifications {
         else -> "VPN работает. При сбое защищённые соединения блокируются."
     }
 
-    fun show(context: android.content.Context, kind: String, title: String, message: String) {
+    fun clear(manager: NotificationManager) {
+        for (id in 2..4) manager.cancel(id)
+    }
+
+    enum class Notice(val key: String, val title: String, val body: String, val id: Int = 2, val minutes: Long = 15) {
+        OUTAGE("outage", "Сбой VPN", "Откройте приложение и проверьте состояние подключения."),
+        RECOVERED("recovered", "Соединение восстановлено", "Проверьте текущее состояние VPN в приложении.", minutes = 1),
+        SUGGESTION("suggestion", "Нет ответа напрямую", "Откройте приложение, чтобы проверить правила VPN.", 3, 5),
+        APPLICATION("application", "Новое приложение", "Откройте настройки приложений и выберите режим VPN.", 4, 5),
+        REVOKED("revoked", "Доступ к VPN отозван или истёк", "Откройте приложение и войдите снова."),
+        PERMISSION("permission", "Разрешение VPN отозвано", "Откройте приложение и подтвердите подключение в Android."),
+        CATALOGUE("catalogue", "Сбой обновления списка приложений", "Повторяем обновление автоматически.")
+    }
+
+    fun event(kind: String): Notice? = when (kind) {
+        "outage" -> Notice.OUTAGE
+        "recovered" -> Notice.RECOVERED
+        "suggestion" -> Notice.SUGGESTION
+        "application" -> Notice.APPLICATION
+        "revoked" -> Notice.REVOKED
+        else -> null
+    }
+
+    fun show(context: Context, notice: Notice, current: () -> Boolean = { true }): Boolean {
         val prefs = context.getSharedPreferences("notices", 0)
         val now = System.currentTimeMillis()
-        val interval = when (kind) { "suggestion", "application" -> 5 * 60 * 1000L; "recovered" -> 60 * 1000L; else -> 15 * 60 * 1000L }
-        if (now - prefs.getLong(kind, 0) < interval) return
-        prefs.edit().putLong(kind, now).apply()
+        if (now - prefs.getLong(notice.key, 0) in 0L until notice.minutes * 60_000) return true
+        val manager = context.getSystemService(NotificationManager::class.java)
+        // Respect explicit opt-out. Re-enabling notifications must not replay
+        // old alerts. The authenticated timeline remains available.
+        if (!manager.areNotificationsEnabled() || manager.getNotificationChannel("events")?.importance == NotificationManager.IMPORTANCE_NONE) return true
         val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val n = Notification.Builder(context, "events").setSmallIcon(R.drawable.ic_line).setContentTitle(title).setContentText(message).setStyle(Notification.BigTextStyle().bigText(message)).setContentIntent(open).setAutoCancel(true).build()
-        try { context.getSystemService(NotificationManager::class.java).notify(if (kind == "application") 4 else if (kind == "suggestion") 3 else 2, n) } catch (_: SecurityException) { }
+        val n = Notification.Builder(context, "events").setSmallIcon(R.drawable.ic_line)
+            .setContentTitle(notice.title).setContentText(notice.body)
+            .setStyle(Notification.BigTextStyle().bigText(notice.body))
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(open).setAutoCancel(true).build()
+        if (!current()) return false
+        try { manager.notify(notice.id, n) }
+        catch (_: SecurityException) { return false }
+        prefs.edit().putLong(notice.key, now).apply()
+        return true
     }
 }

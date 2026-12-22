@@ -7,19 +7,20 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/proxy"
 	vlessin "github.com/xtls/xray-core/proxy/vless/inbound"
 	"google.golang.org/protobuf/proto"
 )
 
 const serverInboundTag = "linevpn-vless"
 
-// Only additive updates are live. Deletion, expiry, key rotation and removal
-// of permissions still cancel the old instance, including accepted streams.
-// Xray's RemoveUser alone does not revoke already authenticated connections.
+// Keep unrelated identities live. An unsupported change or failed update
+// forces Apply to retire the whole instance before rebuilding from next.
 func (r *Runtime) extendServer(next *core.Config) bool {
+	d := r.sessions
+	if d == nil {
+		return false
+	}
 	oldBase, oldUsers, oldRoutes, ok := serverConfigParts(r.config)
 	if !ok {
 		return false
@@ -28,49 +29,39 @@ func (r *Runtime) extendServer(next *core.Config) bool {
 	if !ok || !proto.Equal(oldBase, newBase) {
 		return false
 	}
+	retired := map[string]bool{}
 	for email, user := range oldUsers {
 		if !proto.Equal(user, newUsers[email]) {
-			return false
+			retired[email] = true
 		}
 	}
+	byEmail := make(map[string][]*router.RoutingRule)
+	for _, rule := range newRoutes.Rule {
+		if rule.GetTag() != "allowed" || len(rule.UserEmail) != 1 || newUsers[rule.UserEmail[0]] == nil {
+			return false
+		}
+		email := rule.UserEmail[0]
+		byEmail[email] = append(byEmail[email], rule)
+	}
 	for _, before := range oldRoutes.Rule {
+		if before.GetTag() != "allowed" || len(before.UserEmail) != 1 {
+			return false
+		}
+		email := before.UserEmail[0]
 		preserved := false
-		for _, after := range newRoutes.Rule {
+		for _, after := range byEmail[email] {
 			if preservesRule(before, after) {
 				preserved = true
 				break
 			}
 		}
 		if !preserved {
-			return false
+			retired[email] = true
 		}
-	}
-	// All generated rules grant access to exactly one authenticated identity;
-	// an inserted deny/redirect rule must never qualify as a safe extension.
-	for _, rule := range newRoutes.Rule {
-		if rule.GetTag() != "allowed" || len(rule.UserEmail) != 1 || newUsers[rule.UserEmail[0]] == nil {
-			return false
-		}
-	}
-	manager, ok := r.instance.GetFeature(inbound.ManagerType()).(inbound.Manager)
-	if !ok {
-		return false
-	}
-	handler, err := manager.GetHandler(context.Background(), serverInboundTag)
-	if err != nil {
-		return false
-	}
-	getter, ok := handler.(proxy.GetInbound)
-	if !ok {
-		return false
-	}
-	users, ok := getter.GetInbound().(proxy.UserManager)
-	if !ok {
-		return false
 	}
 	var additions []*protocol.MemoryUser
 	for email, user := range newUsers {
-		if oldUsers[email] != nil {
+		if oldUsers[email] != nil && !retired[email] {
 			continue
 		}
 		memory, err := user.ToMemoryUser()
@@ -80,13 +71,25 @@ func (r *Runtime) extendServer(next *core.Config) bool {
 		additions = append(additions, memory)
 	}
 	routes, ok := r.instance.GetFeature(routing.RouterType()).(routing.Router)
-	if !ok || routes.AddRule(serial.ToTypedMessage(newRoutes), false) != nil {
+	if !ok {
 		return false
 	}
-	// Install permissions before credentials. On any partial failure Apply
-	// replaces the instance from the complete desired configuration.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ctx := context.Background()
+	for email := range retired {
+		if d.users.RemoveUser(ctx, email) != nil {
+			return false
+		}
+		for stream := range d.active[email] {
+			stream.cancel()
+		}
+	}
+	if routes.AddRule(serial.ToTypedMessage(newRoutes), false) != nil {
+		return false
+	}
 	for _, user := range additions {
-		if users.AddUser(context.Background(), user) != nil {
+		if d.users.AddUser(ctx, user) != nil {
 			return false
 		}
 	}

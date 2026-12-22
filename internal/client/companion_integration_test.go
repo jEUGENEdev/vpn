@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/model"
+	"github.com/jEUGENEdev/vpn/internal/transport"
 )
 
 // Exercise the local proxy on a real TCP socket. Only the OS process lookup
@@ -29,10 +30,10 @@ func TestCompanionSOCKSOwnerAndDestination(t *testing.T) {
 		t.Error("attempted direct connection")
 		return errors.New("direct forbidden")
 	}
-	c.Direct.Resolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+	c.Direct.Resolver = transport.DirectResolver(func(string, string, syscall.RawConn) error {
 		t.Error("attempted direct DNS")
-		return nil, errors.New("DNS forbidden")
-	}}
+		return errors.New("DNS forbidden")
+	})
 	companion, ordinary := testApp("a"), testApp("b")
 	c.apps[companion.ID] = model.Application{ApplicationInfo: companion, Decision: "pending"}
 	c.apps[ordinary.ID] = model.Application{ApplicationInfo: ordinary, Decision: "addresses"}

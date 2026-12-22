@@ -25,7 +25,7 @@ import (
 
 func policyServer(t *testing.T) (*server.Server, *httptest.Server, *atomic.Bool) {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	st, err := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
 	}

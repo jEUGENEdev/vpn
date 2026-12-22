@@ -1,6 +1,8 @@
 ﻿# Runs only on disposable GitHub-hosted runners. Always restores their network.
 $ErrorActionPreference = 'Stop'
-if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Use an isolated CI runner for this network test' }
+if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') {
+    throw 'Use a disposable GitHub-hosted Windows runner for this network test'
+}
 Set-Location (Join-Path $PSScriptRoot '..')
 $vpnVersion = python scripts/package_version.py
 if ($LASTEXITCODE -ne 0) { throw 'Invalid installer version' }
@@ -14,25 +16,37 @@ $agent = Join-Path $env:ProgramFiles 'LineVPN/resources/agent/set-agent.exe'
 $log = Join-Path (Get-Location) 'build/windows-install.log'
 $nativeOK = $false
 $env:LINEVPN_NATIVE_RECOVERY_TEST = "1"
-go test ./internal/platform -run TestLegacyUninstallCleanup -v
+# Compile before applying WFP. After killing the agent the runner has no egress.
+$wfpTest = Join-Path $env:RUNNER_TEMP 'linevpn-wfp.test.exe'
+go test -c -o $wfpTest ./internal/platform
+if ($LASTEXITCODE -ne 0) { throw 'WFP tests failed to compile' }
+function Assert-WfpState([string]$Phase) {
+    if ($Phase -eq 'active') {
+        & $agent -check-service
+        if ($LASTEXITCODE -ne 0) { throw 'Agent did not become ready' }
+        $tun = @(Get-NetIPAddress -IPAddress '172.29.255.1' -AddressFamily IPv4)
+        if ($tun.Count -ne 1) { throw 'Expected one active TUN' }
+        $env:LINEVPN_WFP_TUN_INDEX = $tun[0].InterfaceIndex
+    }
+    $env:LINEVPN_WFP_EXPECT = $Phase
+    & $wfpTest '-test.run=^TestNativeWFPState$' -test.v
+    if ($LASTEXITCODE -ne 0) { throw "Unexpected WFP state ($Phase)" }
+}
+Assert-WfpState removed
+& $wfpTest '-test.run=^(TestLegacyUninstallCleanup|TestWFP.*)$' -test.v
 if ($LASTEXITCODE -ne 0) { throw "Legacy WFP migration failed" }
 try {
     $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', '/l*v', ('"' + $log + '"')) -Wait -PassThru
     if ($install.ExitCode -notin @(0, 3010)) { throw "MSI installation failed: $($install.ExitCode)" }
     Write-Output 'MSI installed; waiting for local service'
+    Assert-WfpState active
+    $state = Get-SetState
+    if (-not $state.vpn_enabled -or -not $state.tunnel -or -not $state.guard) { throw 'TUN or persistent guard unavailable' }
     $service = Get-CimInstance Win32_Service -Filter "Name='LineVPN'"
     $image = (Get-Process -Id $service.ProcessId).Path
     if ($image -ne (Resolve-Path -LiteralPath $agent).Path) { throw 'Wrong agent running under LineVPN' }
     $legacyAgent = Join-Path (Split-Path -Parent $agent) 'linevpn-agent.exe'
     if (Test-Path -LiteralPath $legacyAgent) { throw 'Legacy agent installed beside set-agent' }
-    $state = $null
-    for ($i=0; $i -lt 20; $i++) {
-        try {
-            $state = Get-SetState
-            break
-        } catch { Start-Sleep -Seconds 1 }
-    }
-    if (-not $state.tunnel -or -not $state.guard) { throw 'TUN or persistent guard unavailable' }
     # The installer delegates SCM control to this SID, never service
     # configuration, ownership changes or unrestricted process access.
     $operatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -47,6 +61,22 @@ try {
         if ($entry.AceType -eq 'AccessAllowed' -and $entry.SecurityIdentifier.Value -in @('S-1-1-0','S-1-5-4','S-1-5-11','S-1-5-32-545') -and ($entry.AccessMask -band 0x30)) {
             throw 'Service start/stop exposed to other users'
         }
+    }
+    # Verify the installed DACL, including explicit grants left by other users.
+    $ownerSID = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $dataDir = Join-Path $env:ProgramData 'LineVPN'
+    foreach ($file in @('desktop-operator.json', 'control/session.json', 'control/settings.key')) {
+        $acl = Get-Acl -LiteralPath (Join-Path $dataDir $file)
+        if (-not $acl.AreAccessRulesProtected) { throw 'Private session inherits access' }
+        $readers = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference.Value -notin @('S-1-5-18', 'S-1-5-32-544') })
+        if ($file -eq 'desktop-operator.json') {
+            if ($readers.Count -ne 1 -or $readers[0].IdentityReference.Value -ne $ownerSID -or
+                $readers[0].AccessControlType -ne 'Allow' -or
+                ($readers[0].FileSystemRights -band [IO.FileSystemRights]::WriteData)) {
+                throw 'Expected read-only access for the installing account'
+            }
+        } elseif ($readers.Count) { throw 'Private control material readable by another account' }
     }
     # Exercise the shipped Electron/ASAR against the actual service, too.
     $env:LINEVPN_SMOKE_TEST_REPORT = Join-Path (Get-Location) 'build/windows-gui.txt'
@@ -87,17 +117,20 @@ try {
     & curl.exe --silent --output NUL --connect-timeout 2 --max-time 3 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -eq 0) { throw 'Stopping the service released the guard' }
     Start-Service -Name LineVPN
-    & $agent -check-service
-    if ($LASTEXITCODE -ne 0) { throw 'Agent did not become ready after start' }
+    Assert-WfpState active
     Write-Output 'Checking abrupt process termination and retained protection'
     Set-Service LineVPN -StartupType Disabled
     $vpnProcess = (Get-CimInstance Win32_Service -Filter "Name='LineVPN'").ProcessId
     Stop-Process -Id $vpnProcess -Force
-    Start-Sleep -Seconds 2
+    (Get-Service LineVPN).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+    Assert-WfpState crashed
     & curl.exe --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -eq 0) { throw 'Protected traffic escaped after process termination' }
     Set-Service LineVPN -StartupType Automatic
     Start-Service LineVPN
+    Assert-WfpState active
+    $state = Get-SetState
+    if (-not $state.vpn_enabled -or $state.pending_protection -notcontains '1.1.1.1') { throw 'Restart lost protected address or enabled intent' }
     python scripts/test-desktop-clean-install.py $msi
     if ($LASTEXITCODE -ne 0) { throw 'Clean install lifecycle failed' }
     # An enabled service must stop cleanly before MSI removes its executable.
@@ -105,6 +138,7 @@ try {
     if ($remove.ExitCode -notin @(0,3010)) { throw "MSI removal failed: $($remove.ExitCode)" }
     if (Get-Service LineVPN -ErrorAction SilentlyContinue) { throw 'Service survived uninstall' }
     if ((Test-Path $agent) -or (Test-Path $legacyAgent)) { throw 'Agent survived uninstall' }
+    Assert-WfpState removed
     & curl.exe --silent --output NUL --connect-timeout 4 --max-time 8 http://1.1.1.1/cdn-cgi/trace
     if ($LASTEXITCODE -ne 0) { throw 'Network failed after uninstall' }
     Resolve-DnsName example.com -Type A -DnsOnly -QuickTimeout | Out-Null
@@ -123,4 +157,4 @@ try {
     & apps/desktop/assets/set-agent.exe -recover-network
     if (-not $nativeOK) { Start-Process msiexec.exe -ArgumentList @('/x', ('"' + $msi + '"'), '/qn', '/norestart') -Wait | Out-Null }
 }
-if ($nativeOK) { 'PASS: MSI uninstall/fresh install clears state and leaves one product, DNS, protected failures, off/on, process termination and automatic uninstall recovery' | Set-Content build/windows-native.txt }
+if ($nativeOK) { 'PASS: MSI uninstall/fresh install clears state and leaves one product, DNS, protected failures, off/on, IPv4/IPv6 WFP after crash/restart and uninstall recovery' | Set-Content build/windows-native.txt }

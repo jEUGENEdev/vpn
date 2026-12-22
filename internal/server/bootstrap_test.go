@@ -54,7 +54,7 @@ func TestAdminBootstrapUsesConfiguredServerAndCurrentCertificate(t *testing.T) {
 			if err := os.WriteFile(path, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
-			st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+			st, err := store.Initialize(filepath.Join(t.TempDir(), "state.db"))
 			if err != nil {
 				t.Fatal(err)
 			}

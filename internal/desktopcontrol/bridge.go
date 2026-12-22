@@ -38,7 +38,7 @@ type ticket struct {
 	proposal
 	Receipt, Summary, Digest string
 	Created                  time.Time
-	Used                     bool
+	Used, Reviewing          bool
 	Status                   int
 	Result                   json.RawMessage
 }
@@ -77,6 +77,19 @@ func (b *Bridge) pruneLocked() {
 			delete(b.pending, id)
 		}
 	}
+}
+
+// SettingsReviewPending covers a native approval through collection of its
+// one-use receipt. A proposal from a status-only reader cannot delay recovery.
+func (b *Bridge) SettingsReviewPending() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, t := range b.pending {
+		if t.Action == "settings-session" && t.Reviewing && (!t.Used || t.Status == http.StatusOK) && b.now().Sub(t.Created) < lifetime {
+			return true
+		}
+	}
+	return false
 }
 
 // Public serves status and proposals. Only a separate, approved settings grant
@@ -175,6 +188,7 @@ func (b *Bridge) Privileged() http.Handler {
 			return
 		}
 		if r.Method == "GET" && r.URL.Path == "/review" {
+			t.Reviewing = true
 			summary, digest := t.Summary, t.Digest
 			b.mu.Unlock()
 			reply(w, 200, map[string]string{"summary": summary, "digest": digest})

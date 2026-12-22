@@ -78,6 +78,6 @@ func (c *Client) logout() error {
 	clear(c.sent)
 	clear(c.resolved)
 	clear(c.dismissed)
-	c.Events.Reset()
+	c.resetProfileNotificationsLocked()
 	return nil
 }

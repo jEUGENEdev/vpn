@@ -26,7 +26,7 @@ func (c *Client) routeFlowLocked(key flowKey) policy.Route {
 	}
 	gateway := key.Target == p.Endpoint.Addr().String() && key.Port == p.Endpoint.Port()
 	if key.AppID == p.AppID {
-		if gateway && !c.powerPending && c.powerError == "" && c.secondaryAvailableLocked() &&
+		if gateway && !c.powerPending && c.networkErrorLocked() == "" && c.secondaryAvailableLocked() &&
 			(key.Network == "tcp" || key.Network == "udp") {
 			return policy.CompanionGateway
 		}
@@ -61,7 +61,7 @@ func (c *Client) failVPNLocked(key activeFlow) {
 		c.vpnFailures = map[activeFlow]time.Time{}
 	}
 	now := time.Now()
-	if _, exists := c.vpnFailures[key]; !exists && len(c.vpnFailures) >= 1000 {
+	if _, exists := c.vpnFailures[key]; !exists && len(c.vpnFailures) >= maxDiagnostics {
 		var oldest activeFlow
 		var at time.Time
 		for flow, until := range c.vpnFailures {
@@ -78,7 +78,7 @@ func (c *Client) failVPNLocked(key activeFlow) {
 func (c *Client) recoverVPNLocked(key activeFlow) {
 	delete(c.vpnFailures, key)
 	// An unrelated response or elapsed cooldown cannot prove recovery of this
-	// endpoint. Keep its last failure visible until this route receives data.
+	// endpoint. History expiry is handled separately and silently.
 	c.vpnFailed = len(c.vpnFailures) != 0
 }
 
@@ -93,6 +93,9 @@ type vpnIssue struct {
 
 // Caller holds c.mu. Expose bounded diagnostics without credentials or payloads.
 func (c *Client) vpnIssuesLocked() []vpnIssue {
+	return (&statusSnapshot{vpnFailures: c.vpnFailures, apps: c.apps}).vpnIssues()
+}
+func (c *statusSnapshot) vpnIssues() []vpnIssue {
 	issues := make([]vpnIssue, 0, len(c.vpnFailures))
 	for key, at := range c.vpnFailures {
 		route := key.Route

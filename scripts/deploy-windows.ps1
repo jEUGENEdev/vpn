@@ -16,7 +16,8 @@ function Read-DeployValue([string]$Name, [string]$Prompt, [switch]$Secret) {
     return (Read-Host $Prompt)
 }
 
-function Test-DeployInput([string]$Server, [string]$UserName, [string]$Password, [string]$AdminPassword, [string]$SshPort) {
+function Test-DeployInput([string]$Server, [string]$UserName, [string]$Password, [string]$AdminPassword, [string]$SshPort, [string]$PublicAdmin = '') {
+    if ($PublicAdmin -cnotin @('', 'true', 'false')) { throw 'VPN_PUBLIC_ADMIN must be true, false or empty.' }
     $ip = $null
     if ($Server -notmatch '^[0-9a-fA-F:.]+$' -or -not [Net.IPAddress]::TryParse($Server, [ref]$ip)) { throw 'host must be a public IPv4 or IPv6 address.' }
     if ($UserName -cnotmatch '^[a-z_][a-z0-9_-]{0,31}\$?$') { throw 'Invalid SSH username.' }
@@ -113,7 +114,7 @@ function Invoke-RemoteDeployment($Session, [string]$Command) {
             }
             $line = $pendingLine.GetAwaiter().GetResult()
             if ($null -eq $line) { break }
-            if ($line -match '^LINEVPN_(PROFILE_B64|CERT_B64|REALITY_SNI_B64|REMOTE_OK)=(.*)$') { $data[$Matches[1]] = $Matches[2] }
+            if ($line -match '^LINEVPN_(PROFILE_B64|CERT_B64|REALITY_SNI_B64|PUBLIC_ADMIN|REMOTE_OK)=(.*)$') { $data[$Matches[1]] = $Matches[2] }
             else { Write-Host $line }
         }
         $commandObject.EndExecute($pendingCommand) | Out-Null
@@ -135,7 +136,8 @@ function Invoke-Deployment {
     $password = Read-DeployValue 'VPS_PASSWORD' 'password' -Secret
     $adminPassword = Read-DeployValue 'VPN_ADMIN_PASSWORD' 'vpn admin password' -Secret
     $port = if ($env:VPS_PORT) { $env:VPS_PORT } else { '22' }
-    Test-DeployInput $server $username $password $adminPassword $port
+    $publicAdmin = [string]$env:VPN_PUBLIC_ADMIN
+    Test-DeployInput $server $username $password $adminPassword $port $publicAdmin
     $localWork = Join-Path ([IO.Path]::GetTempPath()) ('linevpn-' + [Guid]::NewGuid().ToString('N'))
     $sshSession = $null
     $sftpSession = $null
@@ -166,7 +168,7 @@ function Invoke-Deployment {
         Send-File $sftpSession (Join-Path $localWork 'source.sha256') "$remoteWork/source.sha256"
         Send-File $sftpSession (Join-Path $PSScriptRoot 'deploy-bootstrap.sh') "$remoteWork/bootstrap.sh"
         # Credentials go directly from memory to a protected remote directory over SFTP.
-        $inputBytes = [Text.Encoding]::UTF8.GetBytes("$server`n$port`n$password`n$adminPassword`n")
+        $inputBytes = [Text.Encoding]::UTF8.GetBytes("$server`n$port`n$password`n$adminPassword`n$publicAdmin`n")
         $stream = $sftpSession.Session.OpenWrite("$remoteWork/input")
         try { $stream.Write($inputBytes, 0, $inputBytes.Length) }
         finally { $stream.Dispose(); [Array]::Clear($inputBytes, 0, $inputBytes.Length) }
@@ -176,6 +178,10 @@ function Invoke-Deployment {
         $command = "bash '$remoteWork/bootstrap.sh' '$remoteWork' </dev/null"
         Write-Host 'Installing verified server binaries on VPS.'
         $resultData = Invoke-RemoteDeployment $sshSession $command
+        $enabled = $resultData['PUBLIC_ADMIN']
+        if ($enabled -cnotin @('true', 'false') -or ($publicAdmin -and $publicAdmin -cne $enabled)) {
+            throw 'Missing or unexpected public admin mode.'
+        }
         if (-not $resultData['PROFILE_B64'] -or -not $resultData['CERT_B64']) { throw 'Missing profile or certificate.' }
         $output = Join-Path $LineVpnRoot 'deploy/ansible/generated'
         New-Item -ItemType Directory -Path $output -Force | Out-Null
@@ -185,7 +191,11 @@ function Invoke-Deployment {
         Test-PublicPort $server 8443
         $address = if ($server.Contains(':')) { "[$server]" } else { $server }
         Write-Host "`nDeployment verified: remote HTTPS health and public TCP 443/8443."
-        Write-Host "Admin: https://${address}:8443/"
+        if ($enabled -ceq 'true') {
+            Write-Host "Admin: https://${address}:8443/"
+        } else {
+            Write-Host 'Admin: https://127.0.0.1:8444/ (via SSH port forwarding)'
+        }
         Write-Host 'Public API identity (no enrollment key):'
         Write-Host (Get-Content -LiteralPath (Join-Path $output 'vpn1-bootstrap.txt') -Raw)
         Write-Host 'Get the current connection profile in Admin > Server profile.'
