@@ -139,6 +139,7 @@ jobs:
           VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
           VPN_PUBLIC_ADMIN: ${{ vars.VPN_PUBLIC_ADMIN }}
+          VPN_QUIC_ENABLED: ${{ vars.VPN_QUIC_ENABLED }}
           VPN_ADMIN_PASSWORD: ${{ secrets.VPN_ADMIN_PASSWORD }}
           ANSIBLE_SSH_PASSWORD_MECHANISM: sshpass
         run: |
@@ -171,6 +172,17 @@ jobs:
             deploy/ansible/generated/*-api-cert.pem
           if-no-files-found: error
           retention-days: 14
+      - name: Verify HTTP/3 readiness with the SSH-fetched public identity
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          case "$(cat deploy/ansible/generated/vpn1-quic-enabled.txt)" in
+            false) exit 0 ;;
+            true) ;;
+            *) echo '::error::Missing or invalid server HTTP/3 mode.'; exit 1 ;;
+          esac
+          pin="$(sed -nE 's|^linevpn://[^?]+[?]pin=([A-Za-z0-9_-]{43})$|\1|p' deploy/ansible/generated/vpn1-bootstrap.txt)"
+          go run ./cmd/linevpn-ssh -check -endpoint "${VPS_HOST}:443" -pin "$pin"
       - name: Remove SSH session files
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/linevpn-ssh"

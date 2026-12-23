@@ -37,7 +37,16 @@ func main() {
 	ensureAdmin := flag.String("ensure-admin-password", "", "install admin password from stdin, or migrate the existing file on empty input")
 	migrateAdmin := flag.String("migrate-admin-password", "", "replace legacy admin password file with bcrypt hash")
 	publicAdmin := flag.String("public-admin", "", "set true or false to configure public HTTPS administration on an existing server")
+	quicEnabled := flag.String("quic-enabled", "", "set true or false to configure HTTP/3 on an existing server")
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "quic-enabled" && *quicEnabled != "true" && *quicEnabled != "false" {
+			log.Fatal("-quic-enabled must be true or false")
+		}
+		if *quicEnabled != "" && (flag.NArg() != 0 || f.Name != "dir" && f.Name != "quic-enabled") {
+			log.Fatal("use -quic-enabled only with -dir")
+		}
+	})
 	if *stage != "" {
 		if *renew || *ensureAdminSAN || *hashAdmin || *publicAdmin != "" || *ensureAdmin != "" || *migrateAdmin != "" || flag.NArg() != 0 {
 			log.Fatal("use -stage-ip only with -dir and -ip")
@@ -47,12 +56,16 @@ func main() {
 		}
 		return
 	}
-	if *publicAdmin != "" {
-		enabled, err := strconv.ParseBool(*publicAdmin)
-		if err != nil {
-			log.Fatal("-public-admin must be true or false")
+	if *publicAdmin != "" || *quicEnabled != "" {
+		field, value := "public_admin", *publicAdmin
+		if *quicEnabled != "" {
+			field, value = "quic_enabled", *quicEnabled
 		}
-		changed, err := setPublicAdmin(filepath.Join(*dir, "server.json"), enabled)
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			log.Fatalf("%s must be true or false", field)
+		}
+		changed, err := setServerFlag(filepath.Join(*dir, "server.json"), field, enabled)
 		if err != nil {
 			log.Fatal(err)
 		}
