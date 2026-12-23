@@ -17,6 +17,16 @@ else
   mapfile -t values < "$work/input"
   rm -f -- "$work/input"
   [[ ${#values[@]} == 5 ]] || { echo 'Invalid bootstrap input.' >&2; exit 1; }
+  # A forwarded public VPS_PORT may differ from the port seen by UFW.
+  # Read sshd's server-side port here, before sudo clears the session metadata.
+  read -r -a connection <<< "${SSH_CONNECTION:-}"
+  if [[ ${SSH_CONNECTION:-} == *$'\n'* || ${#connection[@]} != 4 ||
+        ! ${connection[1]} =~ ^[0-9]{1,5}$ || ! ${connection[3]} =~ ^[0-9]{1,5}$ ]] ||
+     (( 10#${connection[3]} < 1 || 10#${connection[3]} > 65535 )); then
+    echo 'Cannot determine local SSH port from SSH_CONNECTION. Firewall unchanged.' >&2
+    exit 1
+  fi
+  values[1]=${connection[3]}
   if [[ $(id -u) != 0 ]]; then
     # Authenticate separately. Neither NOPASSWD nor a cached sudo timestamp can
     # send an unread password into bootstrap/apt/Python stdin.

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 
 	"github.com/xtls/xray-core/app/dispatcher"
@@ -29,7 +30,39 @@ type sessionDispatcher struct {
 	active map[string]map[*liveSession]struct{}
 }
 
-type liveSession struct{ cancel context.CancelFunc }
+type liveSessionKey struct{}
+
+type liveSession struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	sockets []net.Conn
+}
+
+// Xray's copy workers can still write after cancellation, until the outbound
+// handler runs its deferred Close. Revoke the actual sockets synchronously.
+func (s *liveSession) retire() {
+	s.cancel()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, conn := range s.sockets {
+		conn.Close()
+	}
+	s.sockets = nil
+}
+
+// A successful dial can race retirement. Either retirement sees the socket,
+// or we close it here before handing it to the forwarding worker.
+func (s *liveSession) attach(conn net.Conn) (net.Conn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	s.sockets = append(s.sockets, conn)
+	return conn, nil
+}
 
 // A failed update must also reject late work already waiting in the mux
 // layer. Never wait for a dispatch goroutine while holding the admission lock.
@@ -42,7 +75,7 @@ func (d *sessionDispatcher) retireAll() {
 	d.closed = true
 	for _, streams := range d.active {
 		for stream := range streams {
-			stream.cancel()
+			stream.retire()
 		}
 	}
 }
@@ -61,14 +94,14 @@ func (d *sessionDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 		return errors.New("retired server identity")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	stream := &liveSession{cancel}
+	stream := &liveSession{ctx: ctx, cancel: cancel}
 	if d.active[email] == nil {
 		d.active[email] = make(map[*liveSession]struct{})
 	}
 	d.active[email][stream] = struct{}{}
 	d.mu.Unlock()
 	defer func() {
-		cancel()
+		stream.retire()
 		d.mu.Lock()
 		delete(d.active[email], stream)
 		if len(d.active[email]) == 0 {
@@ -76,7 +109,7 @@ func (d *sessionDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 		}
 		d.mu.Unlock()
 	}()
-	return d.Dispatcher.DispatchLink(ctx, dest, link)
+	return d.Dispatcher.DispatchLink(context.WithValue(ctx, liveSessionKey{}, stream), dest, link)
 }
 
 // Xray's mux worker dispatches UDP substreams asynchronously. Use native

@@ -82,7 +82,7 @@ func (r *Runtime) extendServer(next *core.Config) bool {
 			return false
 		}
 		for stream := range d.active[email] {
-			stream.cancel()
+			stream.retire()
 		}
 	}
 	if routes.AddRule(serial.ToTypedMessage(newRoutes), false) != nil {

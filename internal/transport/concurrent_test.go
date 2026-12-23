@@ -20,6 +20,40 @@ import (
 	"github.com/jEUGENEdev/vpn/internal/store"
 )
 
+// Verify that Xray propagates the authenticated context to the system dialer
+// for both ordinary TCP and multiplexed UDP. A round trip alone can't show
+// whether a later revocation can synchronously close the target socket.
+func checkTrackedEgress(t *testing.T, server *Runtime, tcp, udp net.Addr) {
+	t.Helper()
+	server.mu.RLock()
+	defer server.mu.RUnlock()
+	d := server.sessions
+	if d == nil {
+		t.Fatal("server has no session dispatcher")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, email := range []string{"first", "first:apps", "second", "second:apps"} {
+		var hasTCP, hasUDP bool
+		for stream := range d.active[email] {
+			stream.mu.Lock()
+			for _, conn := range stream.sockets {
+				peer := conn.RemoteAddr()
+				switch peer.Network() {
+				case "tcp":
+					hasTCP = hasTCP || peer.String() == tcp.String()
+				case "udp":
+					hasUDP = hasUDP || peer.String() == udp.String()
+				}
+			}
+			stream.mu.Unlock()
+		}
+		if !hasTCP || !hasUDP {
+			t.Errorf("%s tracked target sockets: tcp=%t udp=%t", email, hasTCP, hasUDP)
+		}
+	}
+}
+
 func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ordinary HTTPS site")) }))
 	target.TLS = &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13}
@@ -176,6 +210,7 @@ func TestConcurrentDevicesSurviveEnrollment(t *testing.T) {
 	}
 	open("second")
 	probe("after enrollment") // Both devices, both credentials, TCP and UDP remain usable together.
+	checkTrackedEgress(t, &server, tcp.Addr(), udp.LocalAddr())
 	apply()
 	if server.instance != instance {
 		t.Fatal("unchanged state restarted transport")

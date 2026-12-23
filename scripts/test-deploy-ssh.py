@@ -40,6 +40,7 @@ class PasswordSSHTest(unittest.TestCase):
     def test_real_openssh_askpass_and_streamed_credentials(self):
         key = paramiko.RSAKey.generate(2048)
         received = []
+        commands = []
         with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
             tmp = Path(tmp)
             listener.bind(('127.0.0.1', 0))
@@ -61,6 +62,8 @@ class PasswordSSHTest(unittest.TestCase):
                         command = server.command
                         self.assertNotIn(PASSWORD, command)
                         self.assertNotIn(ADMIN, command)
+                        # The fixture handles one command per authenticated connection.
+                        commands.append(command)
                         if 'mktemp -d' in command:
                             channel.sendall(b'/dev/shm/linevpn-deploy.1234abcd\n')
                         elif command.startswith('umask'):
@@ -119,6 +122,8 @@ class PasswordSSHTest(unittest.TestCase):
                                         env=env, capture_output=True, text=True, timeout=45)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('Deployment verified:', result.stdout)
+                self.assertEqual(commands.count('true'), 1)
+                self.assertTrue(any(command.startswith('bash ') for command in commands[:commands.index('true')]))
                 self.assertEqual(received, [f'127.0.0.1\n{port}\n{PASSWORD}\n{ADMIN}\ntrue\n'.encode()])
                 self.assertNotIn(PASSWORD, result.stdout + result.stderr)
                 self.assertFalse(errors, errors)
@@ -135,6 +140,9 @@ $session = New-SSHSession -ComputerName 127.0.0.1 -Port ([int]$env:TEST_PORT) -C
 try {
     $data = Invoke-RemoteDeployment $session 'if fixture'
     if ($data['REMOTE_OK'] -ne '1') { throw 'Missing SSH.NET result.' }
+    $connection = @{ ComputerName = '127.0.0.1'; Port = [int]$env:TEST_PORT; Credential = $credential; TrustedHostStore = $store }
+    Test-NewSshSession $connection
+    if (-not $session.Session.IsConnected) { throw 'Probe closed the deployment connection.' }
     $methods = [Renci.SshNet.SftpClient].GetMethods().Name
     foreach ($name in @('UploadFile', 'OpenWrite', 'ChangePermissions')) {
         if ($methods -notcontains $name) { throw "Missing SFTP API: $name" }
@@ -152,6 +160,7 @@ try {
                     ps = subprocess.run([os.environ['TEST_PWSH'], '-NoProfile', '-File', str(script)], env=ps_env,
                                         capture_output=True, text=True, timeout=30)
                     self.assertEqual(ps.returncode, 0, ps.stdout + ps.stderr)
+                    self.assertEqual(commands.count('true'), 2)
                     self.assertNotIn(PASSWORD, ps.stdout + ps.stderr)
             finally:
                 stopping.set()

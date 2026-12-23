@@ -483,6 +483,7 @@ async function testQueuedConfirmation(w, confirm) {
   } finally { a.close(); }
   await testPollingBackpressure();
   await testDesktopRecovery();
+  await testProfileTransport();
   await testCombinedAuthentication();
   await testReopenedConfirmation();
   console.log('DOM checks passed: sources, historical search, every list, stable polling, correct action targets and safe text rendering.');
@@ -553,6 +554,45 @@ async function testDesktopRecovery() {
     await w.eval('update()');
     assert.doesNotMatch($('vpn-mode-note').textContent,/Фильтр применён|TUN готов/);
     assert.equal($('vpn-toggle').disabled,true);
+  } finally {w.close()}
+}
+
+async function testProfileTransport() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window;
+  const get=id=>w.document.getElementById(id);
+  const base='linevpn://192.0.2.1:8443?pin=test%2Dx&access=abc%5Fdef';
+  const state={...copy(fixture),account_id:'',status:'setup'};
+  let sent;
+  w.fetch=async (url,options)=>{
+    if(url==='/local/bootstrap'){
+      sent=JSON.parse(options.body).uri;
+      state.quic=sent.includes('via=quic');
+      state.server='https://192.0.2.1:8443';
+    }
+    return {ok:true,json:async()=>copy(state)};
+  };
+  try {
+    await tick();
+    for(const [field,button] of [['bootstrap','import-profile'],['replacement-profile','update-profile']]){
+      await w.eval('update()');
+      const select=get(field+'-transport');
+      assert.equal(select.value,'profile');
+      for(const [mode,uri,expected] of [
+        ['profile',base,base], ['profile',base+'&via=quic',base+'&via=quic'],
+        ['quic',base+'#note',base+'&via=quic#note'], ['quic',base+'&via=quic',base+'&via=quic'],
+        ['tcp',base+'&via=quic#note',base+'#note'], ['tcp',base+'&%76ia=qui%63',base],
+        ['tcp',base+'&via=other',base+'&via=other'], ['tcp',base+'&via=quic&via=quic',base+'&via=quic&via=quic']
+      ]){
+        get(field).value=uri;select.value=mode;
+        await w.eval('update()');
+        sent='';await get(button).onclick();
+        assert.equal(sent,expected);
+        assert.equal(select.value,'profile');
+        assert.equal(get(field).value,'');
+        assert.match(get(field+'-current').textContent,state.quic?/HTTP\/3/:/TCP/);
+      }
+      Object.assign(state,{account_id:'test',status:'ready'});
+    }
   } finally {w.close()}
 }
 

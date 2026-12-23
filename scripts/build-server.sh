@@ -2,8 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o build/linevpn-server-linux-amd64 ./cmd/linevpn-server
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o build/linevpn-keygen-linux-amd64 ./cmd/linevpn-keygen
+# Ansible restarts on a binary change. Keep unrelated Git history out of the binaries.
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags='-s -w' -o build/linevpn-server-linux-amd64 ./cmd/linevpn-server
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -trimpath -ldflags='-s -w' -o build/linevpn-keygen-linux-amd64 ./cmd/linevpn-keygen
 python3 - <<'PY'
 import hashlib
 from pathlib import Path
