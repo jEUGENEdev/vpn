@@ -100,7 +100,7 @@ class DeploymentSettingsTest(unittest.TestCase):
                 sleep.reset_mock()
 
     @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
-    def test_firewall_preserves_actual_ssh_and_skips_updates(self):
+    def test_firewall_preserves_actual_ssh_and_bootstraps_only_once(self):
         import yaml
         root = SCRIPT.parent.parent / 'deploy/ansible'
         play = yaml.safe_load((root / 'deploy.yml').read_text())[0]
@@ -129,11 +129,112 @@ class DeploymentSettingsTest(unittest.TestCase):
         self.assertLess(pre.index(port), pre.index(install))
         self.assertIn("vpn_install_kind.stdout == 'new'", install['ansible.builtin.apt']['name'])
         firewall = next(t for t in pre if 'block' in t and 'community.general.ufw' in str(t))
-        self.assertEqual(firewall['when'], "vpn_install_kind.stdout == 'new'")
+        self.assertEqual(firewall['when'], ["vpn_install_kind.stdout == 'new'", "vpn_ufw_initial.stdout | trim == 'inactive'"])
         rules = [t['community.general.ufw'] for t in firewall['block']]
-        self.assertEqual(rules[0]['port'], '{{ vpn_access_port.stdout }}')
-        self.assertEqual(rules[-1]['state'], 'enabled')
-        self.assertNotIn('community.general.ufw', str(play['tasks']))
+        self.assertEqual(rules[0], {'rule': 'allow', 'port': '{{ vpn_access_port.stdout }}', 'proto': 'tcp'})
+        self.assertTrue(all(t.get('no_log') for t in firewall['block']))
+        self.assertEqual(rules[1], {'rule': 'allow', 'port': '{{ item }}', 'proto': 'tcp'})
+        self.assertEqual(firewall['block'][1]['loop'], ['443', '8443'])
+        self.assertEqual(rules[-2], {'default': 'deny', 'direction': 'incoming'})
+        self.assertEqual(rules[-1], {'state': 'enabled'})
+
+    def test_plan_missing_public_ports(self):
+        import yaml
+        root = SCRIPT.parent.parent
+        play = yaml.safe_load((root / 'deploy/ansible/deploy.yml').read_text())[0]
+        inspect = next(t for t in play['tasks'] if t.get('register') == 'vpn_ufw_plan')
+        self.assertFalse(inspect['changed_when'])
+        path = 'deploy/ansible/ufw_ports.py'
+        self.assertIn(path, (root / 'deploy/source-files.txt').read_text().splitlines())
+        spec = importlib.util.spec_from_file_location('ufw_ports', root / path)
+        planner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(planner)
+        tcp = '### tuple ### allow tcp {} 0.0.0.0/0 any 0.0.0.0/0 in\n'
+        installed = tcp.format(2222) + tcp.format(443) + tcp.format(8443)
+        udp = tcp.format(443).replace('tcp', 'udp')
+        for rules, missing in [
+                ('', ['443/tcp', '8443/tcp', '443/udp']),
+                (installed, ['443/udp']),
+                (installed + udp, []),
+                (installed.replace(tcp.format(8443), ''), ['8443/tcp', '443/udp']),
+                (installed + udp.replace('allow', 'deny'), []),
+                (installed + udp.replace('in\n', 'in_eth0\n'), []),
+                (installed.replace('tcp 443 ', 'tcp 443,444 '), ['443/udp']),
+                (installed.replace('allow tcp 8443', 'limit tcp 8443'), []),
+                (installed.replace('tcp 8443 0.0.0.0/0 any 0.0.0.0/0', 'tcp 8440:8450 0.0.0.0/0 any 192.0.2.0/24'), []),
+                (installed + udp.replace('in\n', 'out\n'), ['443/udp']),
+                (installed + udp.replace('udp', 'any'), []),
+        ]:
+            with self.subTest(rules=rules):
+                self.assertEqual(planner.plan(rules, 4)['missing'], missing)
+        self.assertEqual(planner.plan('', 6)['missing'], ['443/tcp', '8443/tcp'])
+        with self.assertRaises(ValueError):
+            planner.plan('### tuple ### unrecognized', 4)
+        with mock.patch.object(planner.subprocess, 'run', side_effect=FileNotFoundError):
+            self.assertEqual(planner.inspect(4), {'state': 'absent'})
+        with mock.patch.object(planner.subprocess, 'run') as command:
+            command.return_value.stdout = 'Status: inactive\n'
+            self.assertEqual(planner.inspect(4), {'state': 'inactive'})
+            with tempfile.TemporaryDirectory() as tmp:
+                files = {4: Path(tmp) / 'user.rules', 6: Path(tmp) / 'user6.rules'}
+                with mock.patch.object(planner, 'RULES', files):
+                    self.assertEqual(planner.inspect()['state'], 'inactive')
+                    files[6].write_text('### tuple ### deny tcp 22 ::/0 any ::/0 in\n')
+                    self.assertEqual(planner.inspect()['state'], 'saved-rules')
+                    self.assertEqual(planner.inspect(4)['state'], 'inactive')
+            command.return_value.stdout = 'unknown'
+            with self.assertRaises(ValueError):
+                planner.inspect(4)
+            command.return_value.stdout = 'Status: active\n'
+            with mock.patch.object(Path, 'read_text', autospec=True, return_value=installed) as read:
+                self.assertEqual(planner.inspect(4)['missing'], ['443/udp'])
+                read.assert_called_once_with(Path('/etc/ufw/user.rules'))
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
+    def test_apply_only_missing_ufw_rules_for_effective_config(self):
+        import yaml
+        root = SCRIPT.parent.parent / 'deploy/ansible'
+        play = yaml.safe_load((root / 'deploy.yml').read_text())[0]
+        tasks = play['tasks']
+        rules = [t for t in tasks if 'community.general.ufw' in t]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        self.assertTrue(rule['no_log'])
+        self.assertNotIn('notify', rule)
+        self.assertLess(next(i for i, t in enumerate(tasks) if t.get('register') == 'vpn_runtime'), tasks.index(rule))
+        self.assertLess(tasks.index(rule), next(i for i, t in enumerate(tasks) if 'ansible.builtin.raw' in t))
+        # Render the actual rule and conditions without invoking UFW on the test host.
+        rule['ansible.builtin.debug'] = {'msg': rule.pop('community.general.ufw')}
+        rule['register'] = 'observed'
+        steps = []
+        all_ports = ['443/tcp', '8443/tcp', '443/udp']
+        for state, ip, quic, missing, expected in [
+                ('active', '8.8.8.8', True, all_ports, all_ports),
+                ('active', '8.8.8.8', False, all_ports, all_ports[:2]),
+                ('active', '8.8.8.8', True, ['443/udp'], ['443/udp']),
+                ('active', '8.8.8.8', False, ['443/udp'], []),
+                ('active', '8.8.8.8', True, [], []),
+                ('active', '2606:4700:4700::1111', False, all_ports, all_ports[:2]),
+                ('inactive', '8.8.8.8', True, None, []),
+                ('absent', '8.8.8.8', True, None, [])]:
+            ufw = {'state': state}
+            if missing is not None:
+                ufw['missing'] = missing
+            variables = {'vpn_public_ip': ip, 'vpn_ufw': ufw,
+                         'vpn_runtime': {'stdout': json.dumps({'quic_enabled': quic})}}
+            want = [{'rule': 'allow', 'direction': 'in', 'from_ip': '::/0' if ':' in ip else '0.0.0.0/0',
+                     'port': item.split('/')[0], 'proto': item.split('/')[1]} for item in expected]
+            steps.append(dict(rule, vars=variables))
+            steps.append({'ansible.builtin.assert': {'that':
+                "observed.results | selectattr('msg', 'defined') | map(attribute='msg') | list == expected"},
+                'vars': {'expected': want}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'firewall.yml'
+            path.write_text(yaml.safe_dump([{'hosts': 'localhost', 'connection': 'local',
+                'gather_facts': False, 'tasks': steps}]))
+            run = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(path)],
+                                 capture_output=True, text=True, timeout=90)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_ci_only_commit_does_not_change_server_binaries(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,6 +289,8 @@ class DeploymentSettingsTest(unittest.TestCase):
                         '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.2 PROTO=TCP DPT=8443', 'clear'),
             ('private', '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=TCP DPT=2222\n'
                         '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=UDP DPT=8443', 'clear'),
+            ('private', '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=UDP DPT=443', 'firewall-udp443'),
+            ('private', '[UFW BLOCK] IN= OUT=eth0 DST=192.0.2.1 PROTO=UDP DPT=443', 'clear'),
             (None, None, 'incomplete'),
         ]:
             def read(args, **kw):

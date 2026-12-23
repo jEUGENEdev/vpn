@@ -132,18 +132,24 @@
                 flags.append("connection-table")
             if "out of memory: killed process" in kernel or "oom-kill:" in kernel:
                 flags.append("memory")
-            # Compare only logged inbound drops. Never return the source, ports or journal lines.
+            # Compare only logged inbound drops. Never return addresses or journal lines.
             blocked = {sys.argv[1]: set(), "8443": set()}
+            udp_blocked = False
             for line in kernel.splitlines():
                 if "[ufw block]" not in line:
                     continue
                 fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+                if not fields.get("in") or fields.get("out"):
+                    continue
                 port = fields.get("dpt")
-                if (fields.get("in") and not fields.get("out") and fields.get("proto") == "tcp"
-                        and fields.get("src") and port in blocked):
+                if fields.get("proto") == "udp" and port == "443":
+                    udp_blocked = True
+                if fields.get("proto") == "tcp" and fields.get("src") and port in blocked:
                     blocked[port].add(fields["src"])
             if blocked[sys.argv[1]] & blocked["8443"]:
                 flags.append("firewall-both")
+            if udp_blocked:
+                flags.append("firewall-udp443")
             if not ssh or not kernel:
                 flags.append("incomplete")
             print(" ".join(flags) or "clear")
@@ -156,7 +162,7 @@
       ansible.builtin.debug:
         msg: >-
           Recent host signals (sampled, 6h) —
-          {{ ['ssh-admission', 'connection-table', 'memory', 'firewall-both', 'incomplete', 'clear']
+          {{ ['ssh-admission', 'connection-table', 'memory', 'firewall-both', 'firewall-udp443', 'incomplete', 'clear']
              | intersect(vpn_access_diagnostics.stdout.split()) | sort }}
       when: vpn_install_kind.stdout == 'update'
     - name: Install system packages
@@ -166,14 +172,29 @@
         state: present
         update_cache: true
         lock_timeout: 600
-    - name: Configure UFW once before creating the first server identity
+    - name: Check for saved rules before activating a new firewall
+      ansible.builtin.script:
+        cmd: ufw_ports.py bootstrap
+        executable: /usr/bin/python3
+      register: vpn_ufw_initial
+      changed_when: false
       when: vpn_install_kind.stdout == 'new'
+    - name: Check that the firewall is available for a new installation
+      ansible.builtin.assert:
+        that: vpn_ufw_initial.stdout | trim in ['active', 'inactive']
+        fail_msg: UFW is unavailable or has saved rules. Verify SSH access and the existing rules before enabling UFW.
+      when: vpn_install_kind.stdout == 'new'
+    - name: Configure a new firewall before creating the first server identity
+      when:
+        - vpn_install_kind.stdout == 'new'
+        - vpn_ufw_initial.stdout | trim == 'inactive'
       block:
         - name: Allow SSH before enabling firewall
           community.general.ufw:
             rule: allow
             port: "{{ vpn_access_port.stdout }}"
             proto: tcp
+          no_log: true
         - name: Expose only encrypted public services
           community.general.ufw:
             rule: allow
@@ -181,11 +202,16 @@
             proto: tcp
           # XHTTP uses TCP; forwarded application UDP is carried inside this tunnel.
           loop: ['443', '8443']
+          no_log: true
         - name: Deny unsolicited inbound connections
           community.general.ufw:
             default: deny
             direction: incoming
+          no_log: true
+        - name: Enable the firewall after allowing SSH and public TCP ports
+          community.general.ufw:
             state: enabled
+          no_log: true
   tasks:
     - name: Create service account
       ansible.builtin.user:
@@ -313,13 +339,6 @@
       retries: 15
       delay: 2
       no_log: true
-    - name: Verify a fresh SSH login without reusing the deployment control socket
-      when: ansible_connection | default('ssh') != 'local'
-      become: false
-      vars:
-        ansible_ssh_args: '-o ControlMaster=no -o ControlPath=none -o ControlPersist=no'
-      ansible.builtin.raw: 'true'
-      changed_when: false
     - name: Fetch public API identity over SSH (full profile is issued by admin)
       ansible.builtin.fetch:
         src: /etc/linevpn/bootstrap.txt
@@ -353,6 +372,43 @@
           - >-
             vpn_public_admin | default('') == '' or
             (vpn_runtime.stdout | from_json).public_admin == (vpn_public_admin | bool)
+    - name: Inspect UFW without exporting host rules
+      ansible.builtin.script:
+        cmd: "ufw_ports.py {{ 6 if ':' in vpn_public_ip else 4 }}"
+        executable: /usr/bin/python3
+      register: vpn_ufw_plan
+      changed_when: false
+    - name: Record UFW state and missing service ports
+      ansible.builtin.set_fact:
+        vpn_ufw: "{{ vpn_ufw_plan.stdout | from_json }}"
+    - name: Report when an existing server uses no active UFW
+      ansible.builtin.debug:
+        msg: "UFW is {{ vpn_ufw.state }}. Check the host and provider firewall if a public listener is unreachable."
+      when: vpn_install_kind.stdout == 'update' and vpn_ufw.state != 'active'
+    - name: Report ports with custom firewall restrictions
+      ansible.builtin.debug:
+        msg: "Leaving custom access restrictions unchanged for {{ vpn_ufw.restricted | join(', ') }}."
+      when: vpn_ufw.restricted | default([]) | length > 0
+    - name: Allow missing public service ports in active UFW
+      community.general.ufw:
+        rule: allow
+        direction: in
+        from_ip: "{{ '::/0' if ':' in vpn_public_ip else '0.0.0.0/0' }}"
+        port: "{{ item.split('/')[0] }}"
+        proto: "{{ item.split('/')[1] }}"
+      loop: ['443/tcp', '8443/tcp', '443/udp']
+      when:
+        - vpn_ufw.state == 'active'
+        - item in vpn_ufw.missing
+        - item != '443/udp' or (':' not in vpn_public_ip and (vpn_runtime.stdout | from_json).quic_enabled is true)
+      no_log: true
+    - name: Verify a fresh SSH login without reusing the deployment control socket
+      when: ansible_connection | default('ssh') != 'local'
+      become: false
+      vars:
+        ansible_ssh_args: '-o ControlMaster=no -o ControlPath=none -o ControlPersist=no'
+      ansible.builtin.raw: 'true'
+      changed_when: false
     - name: Save public settings on the deployment controller
       delegate_to: localhost
       become: false
