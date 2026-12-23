@@ -113,6 +113,11 @@ function render(){
       state.tunnel&&state.guard?'Туннель и защита запущены':'VPN пока не готов';
     return;
   }
+  const transport=state.quic?'HTTP/3 · UDP 443':'TCP';
+  const hint=state.server||state.account_id?'Сохранено — '+transport+'.':'Для HTTP/3 нужна поддержка на сервере.';
+  for(const id of ['bootstrap-current','replacement-profile-current']){
+    if($(id).textContent!==hint)$(id).textContent=hint;
+  }
   renderDeviceIdentity();const bound=!!state.account_id,reauth=state.status==='auth_required'||state.auth_required,logged=bound&&!reauth;$('tab-register').disabled=bound;$('tab-pair').disabled=bound;$('bootstrap').disabled=false;$('import-profile').disabled=false;renderPower();renderTrafficMode();$('auth-hint').textContent=reauth?'Срок доступа истёк или доступ отозван. Войдите в тот же аккаунт по актуальному ключу. При отзыве профиля сначала импортируйте новый.':mode==='register'?'Выберите имя. Сервер выдаст ключ, а администратор одобрит заявку.':'Вставьте ключ доступа. Имя аккаунта появится после входа.';if(reauth&&mode!=='login')authMode('login');$('setup').hidden=logged;$('dashboard').hidden=!logged;document.querySelectorAll('[data-view]').forEach(b=>b.disabled=!logged);if(!logged)return;const rules=state.rules||[],requests=requestGroups(),devices=state.devices||[];$('account-chip').textContent=state.login||'Аккаунт · '+state.account_id.slice(0,6);$('approved-count').textContent=rules.length;$('pending-count').textContent=requests.length;$('request-count').textContent=requests.length;$('device-count').textContent=devices.filter(d=>!d.revoked&&Date.parse(d.expires)>Date.now()).length;
 const dual=state.traffic_mode==='dual', scoped=state.native_app_scope&&!dual&&state.traffic_mode!=='all';$('guard-warning').hidden=!window.LineBridge||state.vpn_enabled===false||(!scoped&&state.guard);$('guard-title').textContent=scoped&&state.guard?'Android блокирует приложения вне VPN':'Защита при остановке приложения';$('guard-description').textContent=scoped?'В выборочном режиме приложения без разрешения используют обычную сеть. Системная настройка «Блокировать соединения без VPN» лишит их интернета. Без неё Android не гарантирует защиту при остановке процесса VPN.':'Включите «Постоянная VPN» и «Блокировать соединения без VPN» в Android. Это предотвращает прямой доступ при остановке процесса приложения.';
 const off=state.vpn_enabled===false&&state.status==='disabled'&&!powerBusy;
@@ -209,7 +214,27 @@ function authMode(m){
   $('auth-hint').textContent=m==='register'?'Выберите имя. Сохраните выданный ключ и дождитесь одобрения администратора.':'Пароль не нужен. Используйте личный ключ или одноразовый код с другого устройства.';
 }
 ['login','register','pair'].forEach(m=>$('tab-'+m).onclick=()=>authMode(m));
-async function importProfile(field){await act('bootstrap',{uri:field.value.trim()});field.value='';toast('Профиль сохранён. Аккаунт и правила сохранены.');}
+// Preserve all other query bytes. Let the core reject malformed or duplicate via values.
+function profileTransport(uri,choice){
+  if(choice==='profile')return uri;
+  const match=uri.match(/^([^?#]+\?)([^#]*)(#.*)?$/);
+  if(!match)return uri;
+  const [,prefix,query,fragment='']=match;
+  const parts=query.split('&');
+  try{
+    const via=parts.filter(p=>decodeURIComponent(p.split('=',1)[0])==='via');
+    if(!via.length&&choice==='quic')return prefix+query+'&via=quic'+fragment;
+    if(via.length===1&&choice==='tcp'&&decodeURIComponent(via[0])==='via=quic')
+      return prefix+parts.filter(p=>p!==via[0]).join('&')+fragment;
+  }catch{return uri}
+  return uri;
+}
+async function importProfile(field){
+  const select=$(field.id+'-transport');
+  await act('bootstrap',{uri:profileTransport(field.value.trim(),select.value)});
+  field.value='';select.value='profile';
+  toast('Профиль сохранён. Аккаунт и правила сохранены.');
+}
 $('import-profile').onclick=async()=>{try{await importProfile($('bootstrap'))}catch(e){}};
 $('update-profile').onclick=async()=>{try{await importProfile($('replacement-profile'))}catch(e){}};
 ['login','access-key','pair-code'].forEach(id=>$(id).addEventListener('input',resetDeviceChoice));

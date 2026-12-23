@@ -42,6 +42,11 @@ func Description(action string, raw json.RawMessage, server string, application 
 			return "", e
 		}
 		lines = append(lines, "Новый сервер: "+clean(u.Host))
+		if u.Query().Get("via") == "quic" {
+			lines = append(lines, "VPN и API будут подключаться по HTTP/3 через UDP 443.")
+		} else {
+			lines = append(lines, "VPN и API будут подключаться по TCP.")
+		}
 	case "login", "pair/claim":
 		lines = append(lines, "Разрешить вход/привязку этого компьютера с введённым секретом.")
 	case "logout":

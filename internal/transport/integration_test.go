@@ -8,9 +8,12 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 	"github.com/jEUGENEdev/vpn/internal/model"
 	"github.com/jEUGENEdev/vpn/internal/secure"
 	"github.com/jEUGENEdev/vpn/internal/store"
+	"github.com/jEUGENEdev/vpn/internal/transport/bridge"
 	"io"
 	"net"
 	"net/http"
@@ -23,11 +26,15 @@ import (
 // Exercises actual Xray VLESS + XHTTP + REALITY sockets, not a mocked proxy.
 func TestREALITYXHTTPRoundTripAndDeny(t *testing.T) {
 	for _, destinationIP := range []string{"127.0.0.1", "::1"} {
-		t.Run(destinationIP, func(t *testing.T) { realityRoundTripAndDeny(t, destinationIP) })
+		t.Run(destinationIP, func(t *testing.T) { realityRoundTripAndDeny(t, destinationIP, false) })
 	}
 }
 
-func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
+func TestREALITYOverHTTP3(t *testing.T) {
+	realityRoundTripAndDeny(t, "127.0.0.1", true)
+}
+
+func realityRoundTripAndDeny(t *testing.T, destinationIP string, useQUIC bool) {
 	originHeaders := make(chan http.Header, 1)
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/transparent-origin" {
@@ -82,7 +89,34 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 		t.Fatal(e)
 	}
 	p := model.Profile{Server: "127.0.0.1", Port: port, UUID: uuid, SNI: o.SNI, PublicKey: pub, ShortID: o.ShortID, Path: o.Path}
-	if e = client.Apply(ClientConfig(p)); e != nil {
+	clientConfig := ClientConfig
+	if useQUIC {
+		// The externally reachable port is UDP only. Xray still owns its
+		// original TCP port inside the server.
+		socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer socket.Close()
+		if socket.LocalAddr().(*net.UDPAddr).Port == port {
+			// Keep the first UDP reservation until the second is bound.
+			socket, err = net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+		}
+		serverH3 := &http3.Server{
+			Handler:    bridge.Handler(http.NotFoundHandler(), port, ""),
+			TLSConfig:  target.TLS.Clone(),
+			QUICConfig: &quic.Config{Allow0RTT: false},
+		}
+		defer serverH3.Close()
+		go serverH3.Serve(socket)
+		p.Port = socket.LocalAddr().(*net.UDPAddr).Port
+		clientConfig = func(p model.Profile) obj { return QUICClientConfig(p, secure.Pin(target.Certificate())) }
+	}
+	if e = client.Apply(clientConfig(p)); e != nil {
 		t.Fatal(e)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -181,7 +215,7 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 	defer second.Close()
 	secondProfile := p
 	secondProfile.UUID = st.Devices["second"].Secret
-	if e = second.Apply(ClientConfig(secondProfile)); e != nil {
+	if e = second.Apply(clientConfig(secondProfile)); e != nil {
 		t.Fatal(e)
 	}
 	secondTCP, e := second.Dial(ctx, "tcp", echo.Addr().String())
@@ -236,7 +270,7 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 		t.Fatal(e)
 	}
 	client.Close()
-	if e = client.Apply(ClientConfig(p)); e != nil {
+	if e = client.Apply(clientConfig(p)); e != nil {
 		t.Fatal(e)
 	}
 	before := hits.Load()
@@ -252,7 +286,7 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 		}
 	}
 	p.UUID = st.Devices["d"].AppSecret
-	if e = appClient.Apply(ClientConfig(p)); e != nil {
+	if e = appClient.Apply(clientConfig(p)); e != nil {
 		t.Fatal(e)
 	}
 	trusted, e := appClient.Dial(ctx, "tcp", echo.Addr().String())
@@ -303,7 +337,7 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 		t.Fatal("existing trusted UDP flow survived deletion")
 	}
 	appClient.Close()
-	if e = appClient.Apply(ClientConfig(p)); e != nil {
+	if e = appClient.Apply(clientConfig(p)); e != nil {
 		t.Fatal(e)
 	}
 	before = hits.Load()
@@ -319,7 +353,7 @@ func realityRoundTripAndDeny(t *testing.T, destinationIP string) {
 		}
 	}
 	p.UUID = uuid
-	if e = client.Apply(ClientConfig(p)); e != nil {
+	if e = client.Apply(clientConfig(p)); e != nil {
 		t.Fatal(e)
 	}
 	before = hits.Load()

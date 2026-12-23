@@ -47,6 +47,25 @@ var (
 	ErrRedirect               = errors.New("redirects prohibited")
 )
 
+// PinnedTLSConfig verifies the same SPKI and validity period over TCP and QUIC.
+// A self-signed certificate is acceptable only after VerifyConnection succeeds.
+func PinnedTLSConfig(pin string) *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, VerifyConnection: func(c tls.ConnectionState) error {
+		if len(c.PeerCertificates) == 0 || pin == "" || !Equal(Pin(c.PeerCertificates[0]), pin) {
+			return ErrPinMismatch
+		}
+		cert := c.PeerCertificates[0]
+		now := time.Now()
+		if now.Before(cert.NotBefore) {
+			return ErrCertificateNotYetValid
+		}
+		if now.After(cert.NotAfter) {
+			return ErrCertificateExpired
+		}
+		return nil
+	}}
+}
+
 func HTTPClient(pin string) *http.Client {
 	return &http.Client{
 		Timeout:       20 * time.Second,
@@ -57,20 +76,7 @@ func HTTPClient(pin string) *http.Client {
 			IdleConnTimeout:       60 * time.Second,
 			MaxIdleConns:          8,
 			MaxIdleConnsPerHost:   2,
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, VerifyConnection: func(c tls.ConnectionState) error {
-				if len(c.PeerCertificates) == 0 || pin == "" || !Equal(Pin(c.PeerCertificates[0]), pin) {
-					return ErrPinMismatch
-				}
-				cert := c.PeerCertificates[0]
-				now := time.Now()
-				if now.Before(cert.NotBefore) {
-					return ErrCertificateNotYetValid
-				}
-				if now.After(cert.NotAfter) {
-					return ErrCertificateExpired
-				}
-				return nil
-			}},
+			TLSClientConfig:       PinnedTLSConfig(pin),
 		},
 	}
 }

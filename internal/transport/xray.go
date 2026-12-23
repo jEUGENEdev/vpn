@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/policy"
+	"github.com/jEUGENEdev/vpn/internal/transport/bridge"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -143,7 +144,15 @@ type Dialer struct {
 }
 
 func (d *Dialer) DestIpAddress() xnet.IP { return nil }
-func (d *Dialer) Dial(ctx context.Context, _ xnet.Address, dest xnet.Destination, _ *internet.SocketConfig) (net.Conn, error) {
+func (d *Dialer) Dial(ctx context.Context, _ xnet.Address, dest xnet.Destination, opts *internet.SocketConfig) (net.Conn, error) {
+	if custom := opts.GetCustomSockopt(); len(custom) > 0 {
+		endpoint, err := netip.ParseAddrPort(dest.NetAddr())
+		if d.PublicOnly || len(custom) != 1 || custom[0].GetSystem() != "linevpn" || custom[0].GetOpt() != "http3" ||
+			dest.Network != xnet.Network_TCP || err != nil || !endpoint.Addr().Is4() {
+			return nil, errors.New("invalid HTTP/3 transport")
+		}
+		return bridge.Dial(ctx, d.DialContext, endpoint, custom[0].GetValue(), bridge.VPN, "")
+	}
 	return d.DialContext(ctx, dest.Network.SystemString(), dest.NetAddr())
 }
 

@@ -246,6 +246,12 @@ func TestDescriptionDoesNotRevealKeysOrHideAction(t *testing.T) {
 		t.Fatal("unknown action accepted")
 	}
 }
+func TestBootstrapDialogNamesQUICWithoutKey(t *testing.T) {
+	msg, err := Description("bootstrap", []byte(`{"uri":"linevpn://1.2.3.4:8443?access=secret-value&pin=private-pin&via=quic"}`), "", nil)
+	if err != nil || !strings.Contains(msg, "UDP 443") || strings.Contains(msg, "secret-value") || strings.Contains(msg, "private-pin") {
+		t.Fatal("missing transport or leaked credential", err)
+	}
+}
 func TestCredentialsRejectUntrustedDestinations(t *testing.T) {
 	for _, addr := range []string{"http://127.0.0.1:1", "https://example.com:443", "https://user@127.0.0.1:443", "https://127.0.0.1:443/path"} {
 		path := filepath.Join(t.TempDir(), "session.json")
