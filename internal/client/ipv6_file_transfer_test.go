@@ -66,6 +66,12 @@ func TestSelectiveIPv6FileTransfer(t *testing.T) {
 				origin.Listener = listener
 				origin.EnableHTTP2 = true
 				origin.TLS = &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13}
+				if version == 3 {
+					// Only the REALITY target uses TCP here. Bound incomplete TLS
+					// handshakes before the QUIC client hits its 5s idle timeout.
+					// The file transfer itself uses the separate UDP server below.
+					origin.Config.ReadHeaderTimeout = 2 * time.Second
+				}
 				origin.StartTLS()
 				t.Cleanup(origin.Close)
 				destination := listener.Addr().(*net.TCPAddr).AddrPort()
