@@ -43,7 +43,7 @@ function Prepare-ServerBinaries {
         $env:CGO_ENABLED='0';$env:GOOS='linux';$env:GOARCH='amd64'
         New-Item -ItemType Directory -Path 'build' -Force | Out-Null
         foreach ($name in @('server','keygen')) {
-            & go build -trimpath '-ldflags=-s -w' -o "build/linevpn-$name-linux-amd64" "./cmd/linevpn-$name"
+            & go build -buildvcs=false -trimpath '-ldflags=-s -w' -o "build/linevpn-$name-linux-amd64" "./cmd/linevpn-$name"
             if ($LASTEXITCODE -ne 0) { throw 'Local server build failed.' }
         }
         $lines = foreach ($name in @('linevpn-server-linux-amd64','linevpn-keygen-linux-amd64')) {
@@ -89,6 +89,19 @@ function Invoke-CheckedSsh($Session, [string]$Command) {
     $result = Invoke-SSHCommand -SSHSession $Session -Command $Command -TimeOut 60
     if ($result.ExitStatus -ne 0) { throw ('SSH command failed: ' + $result.Error) }
     return (($result.Output -join "`n").Trim())
+}
+
+function Test-NewSshSession([hashtable]$Connection) {
+    # Authenticate a separate connection while keeping the deployment session open.
+    $probe = $null
+    try {
+        $probe = New-SSHSession @Connection -ErrorOnUntrusted
+        Invoke-CheckedSsh $probe 'true' | Out-Null
+    } catch {
+        throw 'Deployment completed but a new SSH login failed. Check access from the provider console.'
+    } finally {
+        if ($probe) { Remove-SSHSession -SessionId $probe.SessionId -ErrorAction SilentlyContinue | Out-Null }
+    }
 }
 
 function Send-File($Session, [string]$LocalPath, [string]$RemotePath) {
@@ -158,7 +171,14 @@ function Invoke-Deployment {
         $securePassword = ConvertTo-SecureString -String $password -AsPlainText -Force
         $credential = New-Object Management.Automation.PSCredential($username, $securePassword)
         Write-Host 'Connecting. New host keys are saved on first use; changed keys are rejected.'
-        $sshSession = New-SSHSession -ComputerName $server -Port ([int]$port) -Credential $credential -AcceptKey -ConnectionTimeout 20 -KeepAliveInterval 30
+        $connection = @{
+            ComputerName = $server
+            Port = [int]$port
+            Credential = $credential
+            ConnectionTimeout = 20
+            KeepAliveInterval = 30
+        }
+        $sshSession = New-SSHSession @connection -AcceptKey
         $remoteWork = Invoke-CheckedSsh $sshSession 'umask 077; test -d /dev/shm || exit 1; mktemp -d /dev/shm/linevpn-deploy.XXXXXXXX'
         if ($remoteWork -cnotmatch '^/dev/shm/linevpn-deploy\.[a-zA-Z0-9]{8}$') { $remoteWork = $null; throw 'Invalid SSH response.' }
         $sftpSession = New-SFTPSession -ComputerName $server -Port ([int]$port) -Credential $credential -AcceptKey -ConnectionTimeout 20
@@ -189,8 +209,9 @@ function Invoke-Deployment {
         [IO.File]::WriteAllBytes((Join-Path $output 'vpn1-api-cert.pem'), [Convert]::FromBase64String($resultData['CERT_B64']))
         Test-PublicPort $server 443
         Test-PublicPort $server 8443
+        Test-NewSshSession $connection
         $address = if ($server.Contains(':')) { "[$server]" } else { $server }
-        Write-Host "`nDeployment verified: remote HTTPS health and public TCP 443/8443."
+        Write-Host "`nDeployment verified: new SSH login, remote HTTPS health and public TCP 443/8443."
         if ($enabled -ceq 'true') {
             Write-Host "Admin: https://${address}:8443/"
         } else {

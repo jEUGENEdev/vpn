@@ -88,6 +88,11 @@ install services/change networking and belong on disposable matching OS hosts.
 
 ## CI and dependency changes
 
+Server deployment depends only on security and Linux validation. Keep Windows
+and macOS launcher checks in a separate workflow with an independent queue.
+Do not add client builds, native runners or their results to server deployment
+without an explicit new request from the repository owner.
+
 Pin external Actions to reviewed full commit SHAs and dependencies to lockfiles.
 Keep checkout credentials disabled outside the main-only installer publisher.
 Use read-only default permissions, no `pull_request_target` execution of PR code,

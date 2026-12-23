@@ -2,7 +2,8 @@
 # Omit to keep the existing mode (local only on a new installation).
 # vpn_public_admin: false
 vpn_public_ip: "{{ ansible_host }}"
-vpn_ssh_port: "{{ ansible_port | default(22) }}"
+# Optional assertion for the SSH listener on the host, after any port forwarding.
+# vpn_ssh_port: 22
 vpn_reality_target: www.microsoft.com
 vpn_admin_password: "{{ vault_admin_password | default('') }}"
 # Build these on the controller with scripts/build-server.sh.

@@ -13,6 +13,7 @@ import (
 	"github.com/jEUGENEdev/vpn/internal/policy"
 	"github.com/jEUGENEdev/vpn/internal/secure"
 	"github.com/jEUGENEdev/vpn/internal/transport"
+	"github.com/jEUGENEdev/vpn/internal/transport/bridge"
 	"io"
 	"net"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 )
 
 type Config struct {
+	QUIC         bool                   `json:"quic,omitempty"`
 	External     *transport.Companion   `json:"secondary_external,omitempty"`
 	Secondary    transport.SecondaryURI `json:"secondary_vpn,omitempty"`
 	Disabled     bool                   `json:"vpn_disabled,omitempty"`
@@ -194,6 +196,10 @@ func (c *Client) configureHTTP() {
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}
+	if c.config.QUIC {
+		c.http = bridge.HTTPClient(c.config.Pin, c.Direct.DialContext)
+		return
+	}
 	c.http = secure.HTTPClient(c.config.Pin)
 	c.http.Transport.(*http.Transport).DialContext = c.Direct.DialContext
 }
@@ -277,7 +283,18 @@ func (c *Client) SetBootstrap(uri string) error {
 		return errors.New("client stopped")
 	}
 	u, _ := url.Parse(strings.TrimSpace(uri))
-	key := u.Query().Get("access")
+	q, queryErr := url.ParseQuery(u.RawQuery)
+	if queryErr != nil || (q.Has("via") && (len(q["via"]) != 1 || q.Get("via") != "quic")) {
+		return errors.New("неизвестный способ подключения в профиле")
+	}
+	useQUIC := q.Get("via") == "quic"
+	if useQUIC {
+		addr, err := netip.ParseAddrPort(u.Host)
+		if err != nil || !addr.Addr().Is4() || addr.Port() != 8443 {
+			return errors.New("для HTTP/3 нужен IPv4 сервера с портом API 8443")
+		}
+	}
+	key := q.Get("access")
 	decoded, keyErr := base64.RawURLEncoding.DecodeString(key)
 	if keyErr != nil || len(key) != 43 || len(decoded) != 32 {
 		return errors.New("нужен новый профиль с ключом подключения: получите его в админке")
@@ -286,14 +303,33 @@ func (c *Client) SetBootstrap(uri string) error {
 		return errors.New("связанное устройство может обновить профиль только того же сервера и сертификата")
 	}
 	next := c.config
-	next.API, next.Pin, next.BootstrapKey = api, pin, key
+	next.API, next.Pin, next.BootstrapKey, next.QUIC = api, pin, key, useQUIC
 	raw, _ := json.Marshal(next)
 	if e = secure.Save(filepath.Join(c.dir, "profile.json"), raw); e != nil {
 		return e
 	}
+	if useQUIC != c.config.QUIC {
+		// A route change takes effect even when the next sync returns the same
+		// account revision. Do not disturb direct flows or the second provider.
+		c.ready = false
+		for flow, info := range c.active {
+			if info.Route == policy.VPN || info.Route == policy.AppVPN {
+				delete(c.active, flow)
+				flow.Close()
+			}
+		}
+		c.vpn.Close()
+		c.appVPN.Close()
+		if !next.Disabled && next.Profile.Token != "" {
+			c.status = "blocked"
+		}
+	}
 	if api != c.config.API || pin != c.config.Pin {
 		c.routeEpoch++
 		c.resetDiagnosticsLocked()
+	} else if useQUIC != c.config.QUIC {
+		c.routeEpoch++
+		c.clearPrimaryFailuresLocked()
 	}
 	c.config = next
 	c.configureHTTP()
@@ -359,6 +395,9 @@ func (c *Client) applyProfile(p model.Profile, acknowledged []model.ApplicationR
 	}
 	if p.Revision < old.Revision {
 		return errors.New("устаревшая политика")
+	}
+	if c.config.QUIC && (p.Port != 443 || c.config.API != "https://"+net.JoinHostPort(p.Server, "8443")) {
+		return errors.New("адрес HTTP/3 не соответствует профилю")
 	}
 	rules, e := policy.Clean(p.Rules)
 	if e != nil {
@@ -438,14 +477,18 @@ func (c *Client) applyProfile(p model.Profile, acknowledged []model.ApplicationR
 		c.lastSync = time.Now()
 		return nil
 	}
-	if e = c.vpn.Apply(transport.ClientConfig(p)); e != nil {
+	clientConfig := transport.ClientConfig
+	if next.QUIC {
+		clientConfig = func(profile model.Profile) map[string]any { return transport.QUICClientConfig(profile, next.Pin) }
+	}
+	if e = c.vpn.Apply(clientConfig(p)); e != nil {
 		c.status = "blocked"
 		return e
 	}
 	if p.AppUUID != "" {
 		appProfile := p
 		appProfile.UUID = p.AppUUID
-		if e = c.appVPN.Apply(transport.ClientConfig(appProfile)); e != nil {
+		if e = c.appVPN.Apply(clientConfig(appProfile)); e != nil {
 			c.status = "blocked"
 			return e
 		}
@@ -680,6 +723,7 @@ func (c *Client) captureStatus() *statusSnapshot {
 		"secondary_unavailable": state.SecondaryUnavailable,
 		"native_app_scope":      c.appScope,
 		"traffic_mode":          state.TrafficMode,
+		"quic":                  c.config.QUIC,
 		"policy_sync_pending":   c.pendingPolicyCountLocked(),
 		"policy_sync_error":     c.policySyncError,
 		"sync_pending":          state.SyncPending,

@@ -39,7 +39,15 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn('internal/ui/**', paths)
             self.assertNotIn('apps/**', paths)
         self.assertEqual(set(deploy['jobs']['deploy']['needs']),
-                         {'security', 'validate', 'validate-windows', 'validate-macos'})
+                         {'security', 'validate'})
+        self.assertEqual(set(deploy['jobs']), {'security', 'validate', 'deploy'})
+        self.assertNotIn('always()', deploy['jobs']['deploy']['if'])
+        self.assertIn("github.ref == 'refs/heads/main'", deploy['jobs']['deploy']['if'])
+        self.assertIn("github.event_name != 'pull_request'", deploy['jobs']['deploy']['if'])
+        launchers = workflow('deployment-launchers.yml')
+        self.assertEqual(set(launchers['jobs']), {'validate-windows', 'validate-macos'})
+        self.assertNotIn('secrets.', str(launchers))
+        self.assertNotIn('linevpn-deploy-', str(launchers))
         self.assertNotIn('android', deploy['jobs']['deploy']['needs'])
 
     def test_actual_release_preflight_accepts_rebuilds_and_guards_publication(self):

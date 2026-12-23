@@ -324,8 +324,13 @@ async function testKeyAuth(page) {
   await page.goto(`http://127.0.0.1:${server.address().port}/#token=ui-test`);
   await page.locator('#setup').waitFor({state:'visible'});
   if(await page.locator('#password').count())throw Error('client still asks for password');
+  await page.setViewportSize({width:320,height:844});
+  await page.locator('#bootstrap-transport').selectOption('quic');
+  if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('transport selection overflow');
   await page.locator('#bootstrap').fill(bootstrapProfile);await page.locator('#import-profile').click();
   await page.waitForFunction(()=>document.getElementById('bootstrap').value==='');
+  if(clientCalls.filter(c=>c.path==='/local/bootstrap').at(-1)?.data.uri!==bootstrapProfile+'&via=quic')throw Error('HTTP/3 selection lost');
+  await page.setViewportSize({width:390,height:844});
   await page.locator('#tab-register').click();await page.locator('#login').fill('eugene');
   await page.locator('#auth-submit').click();await saveIssuedKey(page);
   await page.screenshot({path:'build/ui-key-login-mobile.png',fullPage:true});
@@ -354,6 +359,8 @@ async function testLogout(page) {
   if(!await exit.isVisible())throw Error('no local logout for a connected device');
   await page.locator('#devices-search').fill('old-device');
   await page.locator('.profile-update summary').click();
+  await page.locator('#replacement-profile-transport').selectOption('quic');
+  if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('profile update overflow');
   await page.locator('#replacement-profile').fill(bootstrapProfile);
   await page.locator('#pair-device').click();
   await page.locator('#pair-result').waitFor({state:'visible'});

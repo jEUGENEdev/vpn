@@ -130,7 +130,7 @@ func run() error {
 	}
 	h := newHTTPServer(cfg.Address, s.Handler(ui.Handler("admin")))
 	admin := newHTTPServer(cfg.AdminListenAddress(), s.AdminHandler(ui.Handler("admin")))
-	// Reserve both sockets before serving; failure must not leave half a deployment.
+	// Reserve all configured sockets before serving.
 	publicListener, e := net.Listen("tcp", h.Addr)
 	if e != nil {
 		return e
@@ -143,7 +143,15 @@ func run() error {
 	defer adminListener.Close()
 	defer h.Close()
 	defer admin.Close()
-	serveErrors := make(chan error, 2)
+	serveErrors := make(chan error, 3)
+	h3, e := listenQUIC(":443", cfg, h, runtime.Ready)
+	if e != nil {
+		return e
+	}
+	if h3 != nil {
+		defer h3.Close()
+		go func() { serveErrors <- h3.ServeListener(h3.listener) }()
+	}
 	go func() {
 		serveErrors <- admin.ServeTLS(adminListener, "", "")
 	}()
@@ -165,6 +173,9 @@ func run() error {
 	defer stopCancel()
 	h.Shutdown(stop)
 	admin.Shutdown(stop)
+	if h3 != nil {
+		h3.Shutdown(stop)
+	}
 	maintenance.Wait()
 	if e == http.ErrServerClosed {
 		return nil

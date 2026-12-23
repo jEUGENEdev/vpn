@@ -100,6 +100,157 @@ class DeploymentSettingsTest(unittest.TestCase):
                 sleep.reset_mock()
 
     @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
+    def test_firewall_preserves_actual_ssh_and_skips_updates(self):
+        import yaml
+        root = SCRIPT.parent.parent / 'deploy/ansible'
+        play = yaml.safe_load((root / 'deploy.yml').read_text())[0]
+        pre = play['pre_tasks']
+        port = next(t for t in pre if t.get('register') == 'vpn_access_port')
+        self.assertFalse(port['become'])
+        self.assertNotIn('vpn_ssh_port', yaml.safe_load((root / 'group_vars/all.yml').read_text()))
+        code = port['ansible.builtin.command']['argv'][2]
+        for mode, connection, override, expected in (
+                ('ssh', '192.0.2.1 55555 192.0.2.2 22', '', '22'),
+                ('smart', '2001:db8::1 55555 2001:db8::2 2222', '2222', '2222'),
+                ('local', '', '2222', '2222'),
+                ('local', '', '', None),
+                ('ssh', '', '22', None),
+                ('ssh', '192.0.2.1 55555 192.0.2.2 22', '2200', None),
+                ('ssh', '192.0.2.1 55555 192.0.2.2 22 extra', '', None),
+                *(('ssh', '192.0.2.1 55555 192.0.2.2 ' + v, '', None)
+                  for v in ['-1', '0', '65536', '443', '8443', '8444', '22/tcp'])):
+            with self.subTest(mode=mode, connection=connection, override=override):
+                result = subprocess.run([sys.executable, '-c', code, mode, override],
+                                        env={'SSH_CONNECTION': connection}, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected is not None)
+                self.assertEqual(result.stdout.strip(), expected or '')
+                self.assertNotIn('192.0.2', result.stderr)
+        install = next(t for t in pre if 'ansible.builtin.apt' in t)
+        self.assertLess(pre.index(port), pre.index(install))
+        self.assertIn("vpn_install_kind.stdout == 'new'", install['ansible.builtin.apt']['name'])
+        firewall = next(t for t in pre if 'block' in t and 'community.general.ufw' in str(t))
+        self.assertEqual(firewall['when'], "vpn_install_kind.stdout == 'new'")
+        rules = [t['community.general.ufw'] for t in firewall['block']]
+        self.assertEqual(rules[0]['port'], '{{ vpn_access_port.stdout }}')
+        self.assertEqual(rules[-1]['state'], 'enabled')
+        self.assertNotIn('community.general.ufw', str(play['tasks']))
+
+    def test_ci_only_commit_does_not_change_server_binaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'scripts').mkdir()
+            shutil.copyfile(SCRIPT.with_name('build-server.sh'), root / 'scripts/build-server.sh')
+            (root / 'go.mod').write_text('module example.org/fixture\n\ngo 1.24\n')
+            for name in ('linevpn-server', 'linevpn-keygen'):
+                target = root / 'cmd' / name
+                target.mkdir(parents=True)
+                (target / 'main.go').write_text('package main\nfunc main() { println("first") }\n')
+
+            def run(*cmd):
+                subprocess.run(cmd, cwd=root, check=True, stdout=subprocess.DEVNULL)
+
+            def build():
+                run('git', 'add', 'go.mod', 'scripts', 'cmd', 'workflow.yml')
+                run('git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+                    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
+                run('bash', 'scripts/build-server.sh')
+                return (root / 'build/SHA256SUMS').read_text().splitlines()
+
+            run('git', 'init', '-q')
+            (root / 'workflow.yml').write_text('name: first\n')
+            first = build()
+            (root / 'workflow.yml').write_text('name: second\n')
+            self.assertEqual(first, build())
+            (root / 'cmd/linevpn-server/main.go').write_text('package main\nfunc main() { println("changed") }\n')
+            changed = build()
+            self.assertNotEqual(first[0], changed[0])
+            self.assertEqual(first[1], changed[1])
+
+    def test_access_diagnostics_only_report_fixed_categories(self):
+        import yaml
+        play = yaml.safe_load((SCRIPT.parent.parent / 'deploy/ansible/deploy.yml').read_text())[0]
+        task = next(t for t in play['pre_tasks'] if t.get('register') == 'vpn_access_diagnostics')
+        code = task['ansible.builtin.command']['argv'][2]
+        self.assertTrue(task['no_log'])
+        self.assertFalse(task['changed_when'])
+        from contextlib import redirect_stdout
+        import io
+        for ssh, kernel, expected in [
+            ('private from 192.0.2.1', 'private', 'clear'),
+            ('beginning MaxStartups throttling 192.0.2.1', 'private', 'ssh-admission'),
+            ('private', 'nf_conntrack: table full, dropping packet', 'connection-table'),
+            ('private', 'Out of memory: Killed process 100 (private)', 'memory'),
+            ('drop connection #8 from 192.0.2.1 past MaxStartups',
+             'oom-kill:private', 'ssh-admission memory'),
+            ('private', '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=TCP DPT=2222\n'
+                        '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=TCP DPT=8443', 'firewall-both'),
+            ('private', '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=TCP DPT=2222\n'
+                        '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.2 PROTO=TCP DPT=8443', 'clear'),
+            ('private', '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=TCP DPT=2222\n'
+                        '[UFW BLOCK] IN=eth0 OUT= SRC=192.0.2.1 PROTO=UDP DPT=8443', 'clear'),
+            (None, None, 'incomplete'),
+        ]:
+            def read(args, **kw):
+                self.assertIn('--since=-6h', args)
+                self.assertIn('--lines=1500', args)
+                self.assertLessEqual(kw['timeout'], 5)
+                if ssh is None:
+                    raise subprocess.TimeoutExpired(args, 5)
+                return subprocess.CompletedProcess(args, 0, kernel if '-k' in args else ssh)
+            stream = io.StringIO()
+            with (mock.patch.object(subprocess, 'run', side_effect=read), redirect_stdout(stream),
+                  mock.patch.object(sys, 'argv', ['-c', '2222'])):
+                exec(code, {})
+            self.assertEqual(stream.getvalue().strip(), expected)
+
+    def test_external_ssh_and_web_checks_overlap_and_both_must_pass(self):
+        import yaml
+        workflow = SCRIPT.parent.parent / '.github/workflows/deploy.yml'
+        steps = yaml.safe_load(workflow.read_text())['jobs']['deploy']['steps']
+        commands = next(t['run'] for t in steps if 'inventory.github.yml' in t.get('run', ''))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            generated = root / 'deploy/ansible/generated'
+            generated.mkdir(parents=True)
+            (generated / 'vpn1-public-admin.txt').write_text('true')
+            (generated / 'vpn1-reality-sni.txt').write_text('example.org')
+            for name, peer in [('ansible', 'python'), ('python', 'ansible')]:
+                path = root / name
+                path.write_text(f'''#!/bin/bash
+touch "$RUNNER_TEMP/{name}"
+for i in {{1..100}}; do
+    if test -e "$RUNNER_TEMP/{peer}"; then test "$FAIL" != "{name}"; exit $?; fi
+    sleep 0.01
+done
+exit 2
+''')
+                path.chmod(0o700)
+            (root / 'ansible-playbook').write_text('#!/bin/sh\nexit 0\n')
+            (root / 'ansible-playbook').chmod(0o700)
+            for failure in ['', 'python', 'ansible']:
+                for name in ['ansible', 'python']:
+                    (root / 'runner' / name).unlink(missing_ok=True)
+                result = subprocess.run(['bash', '-e', '-c', commands], cwd=root,
+                                        env={'PATH': str(root) + ':/usr/bin:/bin', 'FAIL': failure,
+                                             'VPS_KNOWN_HOSTS': '', 'RUNNER_TEMP': str(root / 'runner')},
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode == 0, not failure, result.stderr)
+                self.assertTrue(all((root / 'runner' / n).exists() for n in ('ansible', 'python')))
+
+    def test_fresh_remote_ssh_after_restart(self):
+        import yaml
+        play = yaml.safe_load((SCRIPT.parent.parent / 'deploy/ansible/deploy.yml').read_text())[0]
+        tasks = play['tasks']
+        readiness = next(t for t in tasks if t.get('register') == 'vpn_readiness')
+        fresh = next(t for t in tasks if t.get('ansible.builtin.raw') == 'true')
+        self.assertFalse(fresh['changed_when'])
+        self.assertGreater(tasks.index(fresh), tasks.index(readiness))
+        self.assertIn("!= 'local'", fresh['when'])
+        self.assertFalse(fresh['become'])
+        self.assertIn('ControlPath=none', fresh['vars']['ansible_ssh_args'])
+        self.assertNotIn('ansible_ssh_common_args', fresh['vars'])
+        self.assertFalse(fresh.get('ignore_errors', False))
+
     def test_refuse_incomplete_existing_installation(self):
         import yaml
         play = yaml.safe_load((SCRIPT.parent.parent / 'deploy/ansible/deploy.yml').read_text())[0]
@@ -116,6 +267,8 @@ class DeploymentSettingsTest(unittest.TestCase):
             def allowed(ip="8.8.8.8"):
                 result = subprocess.run([sys.executable, '-c', script, config, data, unit, ip],
                                         capture_output=True)
+                if result.returncode == 0:
+                    self.assertEqual(result.stdout.strip(), b'update' if db.exists() else b'new')
                 return result.returncode == 0
 
             self.assertTrue(allowed())

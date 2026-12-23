@@ -28,6 +28,8 @@ type Config struct {
 	RequireRecovery   bool                    `json:"require_recovery,omitempty"`
 	AdminAddress      string                  `json:"admin_address,omitempty"`
 	PublicAdmin       bool                    `json:"public_admin,omitempty"`
+	QUICEnabled       bool                    `json:"quic_enabled,omitempty"`
+	QUICSSHKeyHash    string                  `json:"quic_ssh_key_hash,omitempty"`
 	Address           string                  `json:"address"`
 	PublicIP          string                  `json:"public_ip"`
 	Database          string                  `json:"database"`
@@ -960,6 +962,8 @@ func (c Config) AdminListenAddress() string {
 	return c.AdminAddress
 }
 
+var quicSSHHashRE = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 func (c Config) Validate() error {
 	host, port, err := net.SplitHostPort(c.AdminListenAddress())
 	ip, ipErr := netip.ParseAddr(host)
@@ -968,11 +972,21 @@ func (c Config) Validate() error {
 		return errors.New("admin_address должен быть loopback IP с портом")
 	}
 
-	if ip, e := netip.ParseAddr(c.PublicIP); e != nil || !policy.Public(ip) {
+	publicIP, e := netip.ParseAddr(c.PublicIP)
+	if e != nil || !policy.Public(publicIP) {
 		return errors.New("public_ip должен быть публичным IP")
 	}
 	if c.Transport.Port != 443 {
 		return fmt.Errorf("VPN должен слушать порт 443")
+	}
+	if c.QUICSSHKeyHash != "" && !quicSSHHashRE.MatchString(c.QUICSSHKeyHash) {
+		return errors.New("quic_ssh_key_hash должен содержать SHA-256 в виде 64 строчных hex-символов")
+	}
+	// UDP/443 serves the public API and connects only to fixed IPv4 loopback
+	// ports. Never broaden a private listener or overlap a custom admin port.
+	if c.QUICEnabled && (!publicIP.Is4() || c.Address != ":8443" ||
+		c.Transport.Listen != "0.0.0.0" || c.AdminListenAddress() != "127.0.0.1:8444") {
+		return errors.New("для QUIC нужны IPv4, address=:8443, transport.listen=0.0.0.0 и admin_address=127.0.0.1:8444")
 	}
 	if c.Transport.Path == "" || c.Transport.Path == "/" || !strings.HasPrefix(c.Transport.Path, "/") {
 		return errors.New("нужен непустой XHTTP path")

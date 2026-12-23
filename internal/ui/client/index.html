@@ -91,6 +91,14 @@
 <div class="form-area">
 <label>Профиль сервера<input id="bootstrap" name="server-profile" autocapitalize="none" placeholder="linevpn://IP:8443?pin=…&amp;access=…" spellcheck="false" autocomplete="off">
 </label>
+<label>Подключение к серверу
+<select id="bootstrap-transport" class="profile-transport" aria-describedby="bootstrap-current">
+<option value="profile">Как в профиле</option>
+<option value="quic">HTTP/3 · UDP 443</option>
+<option value="tcp">Обычное · TCP</option>
+</select>
+</label>
+<p class="small" id="bootstrap-current" role="status"></p>
 <button id="import-profile" class="secondary">Добавить сервер ↗</button>
 <div class="auth-tabs" role="group" aria-label="Способ подключения">
 <button type="button" class="selected" id="tab-login" aria-pressed="true">Войти</button>
@@ -277,8 +285,16 @@
 <summary>Обновить профиль сервера</summary>
 <label>Новый профиль<input id="replacement-profile" autocomplete="off" spellcheck="false" placeholder="linevpn://…" name="replacement-profile" autocapitalize="none">
 </label>
+<label>Подключение к серверу
+<select id="replacement-profile-transport" class="profile-transport" aria-describedby="replacement-profile-current">
+<option value="profile">Как в профиле</option>
+<option value="quic">HTTP/3 · UDP 443</option>
+<option value="tcp">Обычное · TCP</option>
+</select>
+</label>
+<p class="small" id="replacement-profile-current" role="status"></p>
 <button id="update-profile" type="button" class="secondary">Сохранить профиль</button>
-<p class="small">Для перевыпущенного профиля того же сервера. Аккаунт и правила сохраняются.</p>
+<p class="small">Вставьте профиль того же сервера. Аккаунт и правила сохранятся.</p>
 </details>
 <div id="pair-result" class="pair-result" hidden="">
 </div>

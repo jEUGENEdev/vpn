@@ -57,18 +57,123 @@
                     sys.exit("Invalid server database. Stop and inspect the original volume.")
             elif (present(unit) or any(present(path) and any(path.iterdir()) for path in (config_dir, data_dir))):
                 sys.exit("Incomplete installation. Restore the original server before deploying.")
+            print("update" if present(config) else "new")
           - /etc/linevpn
           - /var/lib/linevpn
           - /etc/systemd/system/linevpn.service
           - "{{ vpn_public_ip }}"
+      register: vpn_install_kind
       changed_when: false
+    - name: Check the SSH listener before touching packages or firewall
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import os, sys
+            mode, configured = sys.argv[1:]
+            def port(value):
+                if not value.isascii() or not value.isdigit() or len(value) > 5 or not 1 <= int(value) <= 65535:
+                    sys.exit("Cannot identify the server-side SSH port. Firewall unchanged.")
+                return int(value)
+            if mode == "local":
+                actual = port(configured)  # captured by deploy-bootstrap.sh before sudo
+            else:
+                connection = os.environ.get("SSH_CONNECTION", "").split()
+                if len(connection) != 4:
+                    sys.exit("Missing SSH connection metadata. Firewall unchanged.")
+                actual = port(connection[3])
+                if configured and port(configured) != actual:
+                    sys.exit("vpn_ssh_port differs from the SSH listener. Firewall unchanged.")
+            if actual in (443, 8443, 8444):
+                sys.exit("SSH listener conflicts with a LineVPN port. Firewall unchanged.")
+            print(actual)
+          - "{{ ansible_connection | default('ssh') }}"
+          - "{{ vpn_ssh_port | default('') }}"
+      register: vpn_access_port
+      changed_when: false
+    - name: Check recent SSH and kernel capacity warnings locally without exporting logs
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import subprocess, sys
+            def recent(*scope):
+                try:
+                    result = subprocess.run(
+                        ["journalctl", "--quiet", "--no-pager", "--output=cat",
+                         "--since=-6h", "--lines=1500", *scope],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        text=True, errors="replace", timeout=5)
+                    return result.stdout.lower() if result.returncode == 0 else ""
+                except (OSError, subprocess.TimeoutExpired):
+                    return ""
+            ssh = recent("-u", "ssh.service", "-u", "sshd.service")
+            kernel = recent("-k")
+            flags = []
+            if any(text in ssh for text in ("maxstartups throttling", "past maxstartups",
+                                            "penalty: exceeded", "refused connection from")):
+                flags.append("ssh-admission")
+            if "nf_conntrack: table full" in kernel:
+                flags.append("connection-table")
+            if "out of memory: killed process" in kernel or "oom-kill:" in kernel:
+                flags.append("memory")
+            # Compare only logged inbound drops. Never return the source, ports or journal lines.
+            blocked = {sys.argv[1]: set(), "8443": set()}
+            for line in kernel.splitlines():
+                if "[ufw block]" not in line:
+                    continue
+                fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+                port = fields.get("dpt")
+                if (fields.get("in") and not fields.get("out") and fields.get("proto") == "tcp"
+                        and fields.get("src") and port in blocked):
+                    blocked[port].add(fields["src"])
+            if blocked[sys.argv[1]] & blocked["8443"]:
+                flags.append("firewall-both")
+            if not ssh or not kernel:
+                flags.append("incomplete")
+            print(" ".join(flags) or "clear")
+          - "{{ vpn_access_port.stdout }}"
+      register: vpn_access_diagnostics
+      changed_when: false
+      no_log: true
+      when: vpn_install_kind.stdout == 'update'
+    - name: Report only fixed categories for recent capacity warnings
+      ansible.builtin.debug:
+        msg: >-
+          Recent host signals (sampled, 6h) —
+          {{ ['ssh-admission', 'connection-table', 'memory', 'firewall-both', 'incomplete', 'clear']
+             | intersect(vpn_access_diagnostics.stdout.split()) | sort }}
+      when: vpn_install_kind.stdout == 'update'
     - name: Install system packages
       ansible.builtin.apt:
         # An unprivileged SSH user needs setfacl to run checks as linevpn.
-        name: [ca-certificates, ufw, acl]
+        name: "{{ ['ca-certificates', 'acl'] + (['ufw'] if vpn_install_kind.stdout == 'new' else []) }}"
         state: present
         update_cache: true
         lock_timeout: 600
+    - name: Configure UFW once before creating the first server identity
+      when: vpn_install_kind.stdout == 'new'
+      block:
+        - name: Allow SSH before enabling firewall
+          community.general.ufw:
+            rule: allow
+            port: "{{ vpn_access_port.stdout }}"
+            proto: tcp
+        - name: Expose only encrypted public services
+          community.general.ufw:
+            rule: allow
+            port: "{{ item }}"
+            proto: tcp
+          # XHTTP uses TCP; forwarded application UDP is carried inside this tunnel.
+          loop: ['443', '8443']
+        - name: Deny unsolicited inbound connections
+          community.general.ufw:
+            default: deny
+            direction: incoming
+            state: enabled
   tasks:
     - name: Create service account
       ansible.builtin.user:
@@ -164,23 +269,6 @@
         mode: '0644'
       loop: [linevpn.service, linevpn-renew.service, linevpn-renew.timer]
       notify: Restart LineVPN
-    - name: Allow SSH before enabling firewall
-      community.general.ufw:
-        rule: allow
-        port: "{{ vpn_ssh_port | default(ansible_port | default(22)) }}"
-        proto: tcp
-    - name: Expose only encrypted public services
-      community.general.ufw:
-        rule: allow
-        port: "{{ item }}"
-        proto: tcp
-      # XHTTP uses TCP; forwarded application UDP is carried inside this tunnel.
-      loop: ['443', '8443']
-    - name: Deny unsolicited inbound connections
-      community.general.ufw:
-        default: deny
-        direction: incoming
-        state: enabled
     - name: Enable services
       ansible.builtin.systemd:
         name: "{{ item }}"
@@ -206,6 +294,13 @@
       retries: 15
       delay: 2
       no_log: true
+    - name: Verify a fresh SSH login without reusing the deployment control socket
+      when: ansible_connection | default('ssh') != 'local'
+      become: false
+      vars:
+        ansible_ssh_args: '-o ControlMaster=no -o ControlPath=none -o ControlPersist=no'
+      ansible.builtin.raw: 'true'
+      changed_when: false
     - name: Fetch public API identity over SSH (full profile is issued by admin)
       ansible.builtin.fetch:
         src: /etc/linevpn/bootstrap.txt

@@ -1,11 +1,55 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestQUICListenerConfiguration(t *testing.T) {
+	const defaults = `"public_ip":"8.8.8.8","address":":8443","transport":{"listen":"0.0.0.0","port":443,"path":"/test"}`
+	key := strings.Repeat("a3", 32)
+	for _, tc := range []struct {
+		name, extra string
+		valid       bool
+	}{
+		{"legacy", "", true},
+		{"enabled", `,"quic_enabled":true`, true},
+		{"ssh", `,"quic_enabled":true,"quic_ssh_key_hash":"` + key + `"`, true},
+		{"disabled", `,"quic_enabled":false,"quic_ssh_key_hash":"` + key + `"`, true},
+		{"plain key", `,"quic_enabled":true,"quic_ssh_key_hash":"example"`, false},
+		{"uppercase", `,"quic_enabled":true,"quic_ssh_key_hash":"` + strings.ToUpper(key) + `"`, false},
+		{"not hex", `,"quic_enabled":true,"quic_ssh_key_hash":"` + strings.Repeat("g", 64) + `"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			if err := json.Unmarshal([]byte("{"+defaults+tc.extra+"}"), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.Validate(); (err == nil) != tc.valid {
+				t.Fatalf("validation error = %v, want valid = %t", err, tc.valid)
+			}
+		})
+	}
+	for _, change := range []func(*Config){
+		func(c *Config) { c.Address = "127.0.0.1:8443" },
+		func(c *Config) { c.AdminAddress = "127.0.0.1:22" },
+		func(c *Config) { c.PublicIP = "2606:4700:4700::1111" },
+		func(c *Config) { c.Transport.Listen = "::" },
+		func(c *Config) { c.Transport.Listen = "127.0.0.1" },
+	} {
+		var cfg Config
+		if err := json.Unmarshal([]byte("{"+defaults+`,"quic_enabled":true}`), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		change(&cfg)
+		if cfg.Validate() == nil {
+			t.Error("exposed a nonstandard listener on UDP/443")
+		}
+	}
+}
 
 func TestPublicListenerNeverServesAdministration(t *testing.T) {
 	f := newAuthFixture(t)

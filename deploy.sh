@@ -182,9 +182,17 @@ SHA
   install -m 600 "$linevpn_tmp/certificate" "$output/vpn1-api-cert.pem"
   reality_sni=$(decode64 "$sni64")
   verify_public "$output/vpn1-api-cert.pem" "$reality_sni" "$public_admin"
+  # A working deployment connection does not establish that new logins
+  # can pass the updated firewall. Require the host key already trusted above.
+  linevpn_ssh_opts[1]=StrictHostKeyChecking=yes
+  linevpn_ssh_opts+=(-S none)
+  linevpn_deadline=30 ssh_run true </dev/null >/dev/null || {
+    fail 'Deployment completed but a new SSH login failed. Check access from the provider console.'
+    return 1
+  }
   local address=$linevpn_host
   [[ "$address" != *:* ]] || address="[$address]"
-  printf '\nDeployment verified: authenticated HTTPS API and REALITY TLS listener.\n'
+  printf '\nDeployment verified: new SSH login, authenticated HTTPS API and REALITY TLS listener.\n'
   if [[ "$public_admin" == true ]]; then
     printf 'Admin: https://%s:8443/\n' "$address"
   else

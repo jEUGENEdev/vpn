@@ -117,3 +117,13 @@ func ClientConfig(p model.Profile) obj {
 		}},
 	}
 }
+
+// QUICClientConfig marks only the primary XHTTP transport for the installed
+// system dialer. Using an instance-local socket option avoids a global mode
+// switch affecting the secondary provider, the server, or direct connections.
+func QUICClientConfig(p model.Profile, pin string) obj {
+	cfg := ClientConfig(p)
+	stream := cfg["outbounds"].([]obj)[0]["streamSettings"].(obj)
+	stream["sockopt"] = obj{"customSockopt": []obj{{"system": "linevpn", "opt": "http3", "value": pin}}}
+	return cfg
+}

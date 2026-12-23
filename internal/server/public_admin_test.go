@@ -68,7 +68,7 @@ func TestPublicAdminLoginAndAuthorization(t *testing.T) {
 func TestPublicAdminRejectsCrossOriginAndLimitsLogin(t *testing.T) {
 	f := newAuthFixture(t)
 	enablePublicAdmin(t, f.s)
-	h := f.s.Handler(nil)
+	h := f.s.Handler(ui.Handler("admin"))
 	r := httptest.NewRequest("POST", "https://8.8.8.8:8443/api/admin/login", strings.NewReader(`{"password":"admin-password-very-long"}`))
 	r.Header.Set("Origin", "https://attacker.invalid")
 	w := httptest.NewRecorder()
@@ -88,6 +88,16 @@ func TestPublicAdminRejectsCrossOriginAndLimitsLogin(t *testing.T) {
 		}
 		if w.Code != want {
 			t.Fatalf("attempt %d: %d, want %d", i, w.Code, want)
+		}
+	}
+	// A browser sharing a NAT with the throttled client can still reach the page and API.
+	for _, path := range []string{"/", "/app.js", "/healthz"} {
+		r := httptest.NewRequest("GET", "https://8.8.8.8:8443"+path, nil)
+		r.RemoteAddr = "9.9.9.9:4321"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("same IP after login rate limit, %s: %d", path, w.Code)
 		}
 	}
 }
