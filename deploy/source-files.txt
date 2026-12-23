@@ -7,6 +7,7 @@ deploy/requirements.txt
 deploy/remote-requirements.txt
 deploy/ansible/ansible.cfg
 deploy/ansible/deploy.yml
+deploy/ansible/ufw_ports.py
 deploy/ansible/group_vars/all.yml
 deploy/ansible/requirements.yml
 deploy/ansible/templates
