@@ -2,7 +2,7 @@
 
 Личный VPN с разрешениями для отдельных доменов и IP. Клиенты для **Android, Windows и macOS**, сервер на **Xray-core / VLESS / XHTTP / REALITY**, вход по личным ключам, общая политика устройств аккаунта и административное одобрение регистраций. Собственный домен не требуется.
 
-**[Скачать Сеть 0.4.3-preview для Android, Windows и macOS](https://github.com/jEUGENEdev/vpn/releases/tag/v0.4.3-preview).** Полный комплект, контрольные суммы и порядок чистой установки — в [каталоге установщиков](installers/current/).
+**[Скачать «Сеть» для Android, Windows и macOS](https://github.com/jEUGENEdev/vpn/releases).** Полный комплект, контрольные суммы и порядок чистой установки — в [каталоге установщиков](installers/current/).
 
 - [Сборки установщиков и результаты проверок](https://github.com/jEUGENEdev/vpn/actions/workflows/build.yml)
 - [Обновление приложения и ограничения preview](docs/installer-upgrade.md)

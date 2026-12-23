@@ -1,2 +1,2 @@
-0.4.3
-Rebuild after correcting native installer checks.
+0.4.4
+Build clients with optional HTTP/3 access and preserve the Android signing identity.
