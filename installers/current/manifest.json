@@ -1,9 +1,9 @@
 {
-  "version": "0.4.2-preview",
-  "android_version_code": 4002,
+  "version": "0.4.4-preview",
+  "android_version_code": 4004,
   "android_certificate_sha256": "a5ed967ba9dd5cc7626793c6b8eae8ab7d8a904e855355b71d6ba9b17e84b8a5",
-  "source_commit": "4018b8e937bc527faff4373b9013755371e94326",
-  "built_at": "2026-11-25T17:17:42.290932+00:00",
+  "source_commit": "e90dfa71b62876c78bc325ac489d50d58d8ebe22",
+  "built_at": "2026-12-23T01:07:26.523778+00:00",
   "status": "preview-native-acceptance-required",
   "signing": {
     "android": "persistent certificate verified against the pinned identity; see docs/android-signing.md for legacy migration",
@@ -12,19 +12,19 @@
   },
   "files": [
     {
-      "name": "\u0421\u0435\u0442\u044c-0.4.2-android-preview.apk",
-      "size": 86792071,
-      "sha256": "91865a16ce6875f513fec48b37821f4aa6d95da93bcbd83d8a616ae537fa1c01"
+      "name": "\u0421\u0435\u0442\u044c-0.4.4-android-preview.apk",
+      "size": 86919030,
+      "sha256": "fac458c222525fb63a98aef0646be66f939f5bd6604e60449097296754ceb1db"
     },
     {
-      "name": "\u0421\u0435\u0442\u044c-0.4.2-macos-universal.dmg",
-      "size": 313408951,
-      "sha256": "1961ecee0e0e41598f9494f5096190406cf803eb51d0e027286b419c927738fe"
+      "name": "\u0421\u0435\u0442\u044c-0.4.4-macos-universal.dmg",
+      "size": 312871531,
+      "sha256": "0c91d97ceb5b0bd9c5c741b8e58e4cb44372be5dbd999a57c3a0529095a0c17c"
     },
     {
-      "name": "\u0421\u0435\u0442\u044c-0.4.2-windows-x64.msi",
-      "size": 178327552,
-      "sha256": "cb5fbd84b097eea7c99a448f0fa1aacf5b4e23326e6a66e876151a51c88cd618"
+      "name": "\u0421\u0435\u0442\u044c-0.4.4-windows-x64.msi",
+      "size": 178712576,
+      "sha256": "c8657ca24cb32163a4c8433d3bd11545568fbbd8c2bd3a6a29705f92c236da7f"
     }
   ]
 }
