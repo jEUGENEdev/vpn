@@ -237,6 +237,31 @@ exit 2
                 self.assertEqual(result.returncode == 0, not failure, result.stderr)
                 self.assertTrue(all((root / 'runner' / n).exists() for n in ('ansible', 'python')))
 
+    def test_external_http3_check_uses_public_identity_and_requires_success(self):
+        import yaml
+        workflow = SCRIPT.parent.parent / '.github/workflows/deploy.yml'
+        steps = yaml.safe_load(workflow.read_text())['jobs']['deploy']['steps']
+        commands = next(t['run'] for t in steps if 'linevpn-ssh -check' in t.get('run', ''))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            generated = root / 'deploy/ansible/generated'
+            generated.mkdir(parents=True)
+            pin = secrets.token_urlsafe(32)
+            (generated / 'vpn1-bootstrap.txt').write_text(f'linevpn://8.8.8.8:8443?pin={pin}\n')
+            (root / 'go').write_text('#!/bin/sh\nprintf "%s" "$*" > args\nexit "$STATUS"\n')
+            (root / 'go').chmod(0o700)
+            for mode, status, ok in [('true', 0, True), ('true', 1, False), ('false', 1, True), ('', 0, False)]:
+                args = root / 'args'
+                args.unlink(missing_ok=True)
+                (generated / 'vpn1-quic-enabled.txt').write_text(mode + '\n')
+                run = subprocess.run(['bash', '-e', '-c', commands], cwd=tmp, capture_output=True, text=True,
+                                     env={'PATH': tmp + ':/usr/bin:/bin', 'VPS_HOST': '8.8.8.8', 'STATUS': str(status)})
+                self.assertEqual(run.returncode == 0, ok)
+                self.assertNotIn(pin, run.stdout + run.stderr)
+                self.assertEqual(args.exists(), mode == 'true')
+                if mode == 'true':
+                    self.assertEqual(args.read_text(), 'run ./cmd/linevpn-ssh -check -endpoint 8.8.8.8:443 -pin ' + pin)
+
     def test_fresh_remote_ssh_after_restart(self):
         import yaml
         play = yaml.safe_load((SCRIPT.parent.parent / 'deploy/ansible/deploy.yml').read_text())[0]
@@ -265,7 +290,7 @@ exit 2
             db = data / 'server.db'
 
             def allowed(ip="8.8.8.8"):
-                result = subprocess.run([sys.executable, '-c', script, config, data, unit, ip],
+                result = subprocess.run([sys.executable, '-c', script, config, data, unit, ip, ''],
                                         capture_output=True)
                 if result.returncode == 0:
                     self.assertEqual(result.stdout.strip(), b'update' if db.exists() else b'new')
@@ -293,8 +318,75 @@ exit 2
             self.assertFalse(allowed())
             identity.write_text('linevpn://8.8.8.8:8443?pin=test')
             self.assertTrue(allowed())
+            # Simulate another service on UDP 443 without touching a host port.
+            with mock.patch('socket.socket') as udp, mock.patch('builtins.print'), mock.patch.object(
+                    sys, 'argv', ['-c', str(config), str(data), str(unit), '8.8.8.8', 'true']):
+                bind = udp.return_value.__enter__.return_value.bind
+                bind.side_effect = OSError('busy')
+                with self.assertRaisesRegex(SystemExit, 'UDP 443'):
+                    exec(script, {})
+                bind.assert_called_once_with(('0.0.0.0', 443))
+                sys.argv[5] = 'false'
+                exec(script, {})
+                sys.argv[5] = 'true'
+                settings = json.loads((config / 'server.json').read_text())
+                settings['quic_enabled'] = True
+                (config / 'server.json').write_text(json.dumps(settings))
+                exec(script, {})
+                self.assertEqual(bind.call_count, 1)
             db.chmod(0o400)
             self.assertFalse(allowed())
+
+    @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
+    def test_http3_update_on_github_ipv4(self):
+        import yaml
+        root = SCRIPT.parent.parent
+        ansible = root / 'deploy/ansible'
+        play = yaml.safe_load((ansible / 'deploy.yml').read_text())[0]
+        tasks = [t for t in play['tasks'] if t.get('register') == 'vpn_quic']
+        self.assertEqual(len(tasks), 1)
+        task = tasks[0]
+        self.assertEqual(task.pop('notify'), 'Restart LineVPN')
+        inventory = yaml.safe_load((ansible / 'inventory.github.yml').read_text())
+        host = inventory['all']['children']['vpn']['hosts']['vpn1']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'server.json'
+            original = {'address': ':8443', 'public_ip': '8.8.8.8', 'public_admin': True,
+                        'transport': {'port': 443, 'listen': '0.0.0.0', 'path': '/synthetic'},
+                        'quic_ssh_key_hash': 'a' * 64, 'future_field': {'retain': True}}
+            path.write_text(json.dumps(original))
+            keygen = os.environ.get('LINEVPN_TEST_KEYGEN')
+            if not keygen:
+                keygen = str(Path(tmp) / 'linevpn-keygen')
+                subprocess.run(['go', 'build', '-o', keygen, './cmd/linevpn-keygen'], cwd=root, check=True)
+            argv = task['ansible.builtin.command']['argv']
+            self.assertEqual(argv[:3], ['/usr/local/bin/linevpn-keygen', '-dir', '/etc/linevpn'])
+            argv[0], argv[2] = keygen, tmp
+            steps = []
+            for kind, ip, choice, result in [
+                ('new', '8.8.8.8', host['vpn_quic_enabled'], 'skipped'),
+                ('update', '2606:4700:4700::1111', host['vpn_quic_enabled'], 'skipped'),
+                ('update', '8.8.8.8', None, 'skipped'),
+                ('update', '8.8.8.8', host['vpn_quic_enabled'], 'changed'),
+                ('update', '8.8.8.8', host['vpn_quic_enabled'], 'not changed'),
+            ]:
+                variables = {'vpn_install_kind': {'stdout': kind}, 'vpn_public_ip': ip}
+                if choice is not None:
+                    variables['vpn_quic_enabled'] = choice
+                steps.extend([dict(task, vars=variables), {'ansible.builtin.assert': {'that': 'vpn_quic is ' + result}}])
+            playbook = Path(tmp) / 'quic.yml'
+            for value, expected in [('', True), ('false', False)]:
+                playbook.write_text(yaml.safe_dump([{'hosts': 'localhost', 'connection': 'local',
+                    'gather_facts': False, 'vars': {'ansible_python_interpreter': sys.executable}, 'tasks': steps}]))
+                run = subprocess.run(['ansible-playbook', '-i', 'localhost,', str(playbook)],
+                                     env=dict(os.environ, VPN_QUIC_ENABLED=value), capture_output=True, text=True, timeout=120)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(json.loads(path.read_text()), dict(original, quic_enabled=expected))
+            original['transport']['listen'] = '127.0.0.1'
+            path.write_text(json.dumps(original))
+            run = subprocess.run([keygen, '-dir', tmp, '-quic-enabled=true'], capture_output=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(path.read_text(), json.dumps(original))
 
     @unittest.skipUnless(shutil.which('ansible-playbook'), 'requires deployment tools')
     def test_public_admin_requires_explicit_deployment_choice(self):

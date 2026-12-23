@@ -12,39 +12,43 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-func TestPublicAdminConfigurationPreservesServerIdentity(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "server.json")
-	original := []byte(`{"address":":8443","public_ip":"8.8.8.8","database":"/var/lib/linevpn/server.db","admin_address":"127.0.0.1:8444","transport":{"port":443,"path":"/unchanged","private_key":"synthetic-key"},"future_field":{"retain":true}}`)
-	if err := os.WriteFile(path, original, 0600); err != nil {
-		t.Fatal(err)
-	}
-	var before map[string]any
-	if err := json.Unmarshal(original, &before); err != nil {
-		t.Fatal(err)
-	}
-	for _, enabled := range []bool{true, false} {
-		changed, err := setPublicAdmin(path, enabled)
-		if err != nil || !changed {
-			t.Fatal("visibility update failed", changed, err)
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var after map[string]any
-		if err := json.Unmarshal(raw, &after); err != nil {
-			t.Fatal(err)
-		}
-		if after["public_admin"] != enabled {
-			t.Fatal("wrong visibility")
-		}
-		delete(after, "public_admin")
-		if !reflect.DeepEqual(before, after) {
-			t.Fatal("configuration update changed server identity or unrelated fields")
-		}
-		if changed, err := setPublicAdmin(path, enabled); err != nil || changed {
-			t.Fatal("configuration update is not idempotent", err)
-		}
+func TestServerFlagsPreserveIdentity(t *testing.T) {
+	for _, field := range []string{"public_admin", "quic_enabled"} {
+		t.Run(field, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "server.json")
+			original := []byte(`{"address":":8443","public_ip":"8.8.8.8","database":"/var/lib/linevpn/server.db","admin_address":"127.0.0.1:8444","transport":{"listen":"0.0.0.0","port":443,"path":"/unchanged","private_key":"synthetic-key"},"future_field":{"retain":true}}`)
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var before map[string]any
+			if err := json.Unmarshal(original, &before); err != nil {
+				t.Fatal(err)
+			}
+			for _, enabled := range []bool{true, false} {
+				changed, err := setServerFlag(path, field, enabled)
+				if err != nil || !changed {
+					t.Fatal("configuration update failed", changed, err)
+				}
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var after map[string]any
+				if err := json.Unmarshal(raw, &after); err != nil {
+					t.Fatal(err)
+				}
+				if after[field] != enabled {
+					t.Fatal("wrong server setting")
+				}
+				delete(after, field)
+				if !reflect.DeepEqual(before, after) {
+					t.Fatal("configuration update changed server identity or unrelated fields")
+				}
+				if changed, err := setServerFlag(path, field, enabled); err != nil || changed {
+					t.Fatal("configuration update is not idempotent", err)
+				}
+			}
+		})
 	}
 }
 
@@ -54,7 +58,7 @@ func TestPublicAdminConfigurationRejectsInvalidInputWithoutWriting(t *testing.T)
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if changed, err := setPublicAdmin(path, true); err == nil || changed {
+		if changed, err := setServerFlag(path, "public_admin", true); err == nil || changed {
 			t.Fatal("invalid configuration accepted")
 		}
 		after, err := os.ReadFile(path)

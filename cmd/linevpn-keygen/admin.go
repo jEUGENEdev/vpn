@@ -10,8 +10,8 @@ import (
 	"github.com/jEUGENEdev/vpn/internal/server"
 )
 
-// Update only the visibility setting, retaining keys and unknown config fields.
-func setPublicAdmin(path string, enabled bool) (bool, error) {
+// Change one deployment setting, retaining keys and unknown config fields.
+func setServerFlag(path, field string, enabled bool) (bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
@@ -20,17 +20,28 @@ func setPublicAdmin(path string, enabled bool) (bool, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return false, errors.New("invalid server configuration")
 	}
+	var setting *bool
+	switch field {
+	case "public_admin":
+		setting = &cfg.PublicAdmin
+	case "quic_enabled":
+		setting = &cfg.QUICEnabled
+	default:
+		return false, errors.New("unknown server setting")
+	}
+	changed := *setting != enabled
+	*setting = enabled
 	if err := cfg.Validate(); err != nil {
 		return false, err
 	}
-	if cfg.PublicAdmin == enabled {
+	if !changed {
 		return false, nil
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return false, errors.New("invalid server configuration")
 	}
-	fields["public_admin"], err = json.Marshal(enabled)
+	fields[field], err = json.Marshal(enabled)
 	if err != nil {
 		return false, err
 	}

@@ -19,13 +19,17 @@
       ansible.builtin.assert:
         that: vpn_public_admin is boolean or vpn_public_admin | default('') in ['', 'true', 'false']
         fail_msg: Set vpn_public_admin to true or false, or omit it to keep the current setting.
+    - name: Validate optional HTTP/3 setting
+      ansible.builtin.assert:
+        that: vpn_quic_enabled is boolean or vpn_quic_enabled | default('') in ['', 'true', 'false']
+        fail_msg: Set vpn_quic_enabled to true or false, or omit it to keep the current setting.
     - name: Distinguish a fresh installation from missing server state
       ansible.builtin.command:
         argv:
           - python3
           - -c
           - |
-            import ipaddress, json, stat, sys
+            import ipaddress, json, socket, stat, sys
             from urllib.parse import urlsplit
             from pathlib import Path
             config_dir, data_dir, unit = map(Path, sys.argv[1:4])
@@ -55,6 +59,13 @@
                 info = database.lstat()
                 if not stat.S_ISREG(info.st_mode) or not info.st_size or not info.st_mode & stat.S_IWUSR:
                     sys.exit("Invalid server database. Stop and inspect the original volume.")
+                # A running HTTP/3 listener already owns the socket on repeat deployments.
+                if sys.argv[5] == 'true' and not settings.get('quic_enabled', False):
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                            udp.bind(('0.0.0.0', 443))
+                    except OSError:
+                        sys.exit("Cannot bind UDP 443 for HTTP/3. Check the existing listener before deploying.")
             elif (present(unit) or any(present(path) and any(path.iterdir()) for path in (config_dir, data_dir))):
                 sys.exit("Incomplete installation. Restore the original server before deploying.")
             print("update" if present(config) else "new")
@@ -62,6 +73,7 @@
           - /var/lib/linevpn
           - /etc/systemd/system/linevpn.service
           - "{{ vpn_public_ip }}"
+          - "{{ vpn_quic_enabled | default('') | string | lower }}"
       register: vpn_install_kind
       changed_when: false
     - name: Check the SSH listener before touching packages or firewall
@@ -238,6 +250,13 @@
       changed_when: vpn_admin_hash.stdout == 'changed'
       no_log: true
       notify: Restart LineVPN
+    - name: Configure HTTP/3 on an existing server
+      ansible.builtin.command:
+        argv: [/usr/local/bin/linevpn-keygen, -dir, /etc/linevpn, "-quic-enabled={{ vpn_quic_enabled | string | lower }}"]
+      when: vpn_install_kind.stdout == 'update' and vpn_quic_enabled | default('') != ''
+      register: vpn_quic
+      changed_when: vpn_quic.stdout == 'changed'
+      notify: Restart LineVPN
     - name: Configure public HTTPS administration
       ansible.builtin.command:
         argv: [/usr/local/bin/linevpn-keygen, -dir, /etc/linevpn, "-public-admin={{ vpn_public_admin | string | lower }}"]
@@ -311,7 +330,7 @@
         src: /etc/linevpn/api-cert.pem
         dest: "{{ playbook_dir }}/generated/{{ inventory_hostname }}-api-cert.pem"
         flat: true
-    - name: Read public settings for external HTTPS and REALITY verification
+    - name: Read public settings for external HTTPS, HTTP/3 and REALITY verification
       become_user: linevpn
       ansible.builtin.command:
         argv:
@@ -321,12 +340,15 @@
             import json
             with open('/etc/linevpn/server.json') as f:
                 cfg = json.load(f)
-            print(json.dumps({'sni': cfg['transport']['sni'], 'public_admin': cfg.get('public_admin', False)}))
+            print(json.dumps({'sni': cfg['transport']['sni'], 'public_admin': cfg.get('public_admin', False),
+                              'quic_enabled': cfg.get('quic_enabled', False)}))
       register: vpn_runtime
       changed_when: false
-    - name: Verify configured administration mode before external checks
+    - name: Verify configured administration and HTTP/3 modes before external checks
       ansible.builtin.assert:
         that:
+          - (vpn_runtime.stdout | from_json).quic_enabled is boolean
+          - vpn_quic is skipped or (vpn_runtime.stdout | from_json).quic_enabled == (vpn_quic_enabled | bool)
           - (vpn_runtime.stdout | from_json).public_admin is boolean
           - >-
             vpn_public_admin | default('') == '' or
@@ -343,6 +365,8 @@
           value: "{{ (vpn_runtime.stdout | from_json).sni }}"
         - name: public-admin
           value: "{{ (vpn_runtime.stdout | from_json).public_admin | lower }}"
+        - name: quic-enabled
+          value: "{{ (vpn_runtime.stdout | from_json).quic_enabled | lower }}"
   handlers:
     - name: Restart LineVPN
       ansible.builtin.systemd:
