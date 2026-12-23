@@ -1,2 +1,2 @@
 0.4.3
-Rebuild after correcting native installer checks.
+Rebuild after integrating #93. The previous request stopped before publication when main advanced.
