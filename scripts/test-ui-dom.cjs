@@ -56,6 +56,87 @@ function input(w, id, value) {
 }
 function visible(w, selector) { return [...w.document.querySelectorAll(selector)].filter(node => !node.hidden); }
 
+async function testDualAdapter() {
+  const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window;
+  const get=id=>w.document.getElementById(id);
+  const first={name:'utun7',id:'a'.repeat(64)}, replacement={name:'utun7',id:'c'.repeat(64)};
+  const state={...copy(fixture),device:{platform:'darwin'},traffic_mode:'selective',secondary_adapters:[]};
+  const endpoint='1.1.1.1:443', actions=[];
+  try {
+    await tick();
+    w.fetch=async(path,options)=>{
+      if(options.method==='POST'){
+        actions.push([path,JSON.parse(options.body)]);
+        Object.assign(state,{traffic_mode:'dual',secondary_configured:true,secondary_external:{app_id:app.id,adapter:replacement,endpoint}});
+      }
+      return {ok:true,json:async()=>copy(state)};
+    };
+    const refresh=()=>w.eval('update()');
+    await refresh();
+    get('traffic-mode').value='dual';
+    await get('traffic-mode').onchange();
+    const adapter=get('secondary-adapter'), save=get('secondary-save');
+    assert.ok(adapter&&!adapter.disabled,'desktop should start with the other VPN tunnel');
+    assert.equal(get('secondary-port').disabled,true);
+    assert.equal(get('secondary-uri').disabled,true);
+    assert.equal(save.disabled,true);
+    get('secondary-app').value=app.id;
+    get('secondary-endpoint').value=endpoint;
+    state.secondary_adapters=[first];
+    await refresh();
+    assert.equal(adapter.value,'','automatically selected an adapter');
+    const spaced={name:'Example  Tunnel',id:'f'.repeat(64)};
+    state.secondary_adapters=[first,spaced];
+    await refresh();
+    adapter.value=spaced.id;
+    adapter.dispatchEvent(new w.Event('change'));
+    assert.equal(adapter.value,spaced.id,'an adapter name must retain internal spaces');
+    adapter.value=first.id;
+    adapter.dispatchEvent(new w.Event('change'));
+    assert.equal(save.disabled,false);
+    await refresh();
+    assert.equal(adapter.value,first.id,'polling lost adapter selection');
+    state.secondary_adapters=[{name:'utun3',id:'d'.repeat(64)},first];
+    await refresh();
+    assert.equal(adapter.value,first.id,'unrelated interface change lost selection');
+    state.secondary_adapters=[replacement];
+    await refresh();
+    assert.equal(adapter.value,'','accepted a different tunnel with the same name');
+    assert.equal(save.disabled,true);
+    adapter.value=replacement.id;
+    adapter.dispatchEvent(new w.Event('change'));
+    await get('secondary-form').onsubmit({preventDefault(){}});
+    assert.deepEqual(actions,[['/local/secondary-vpn',{confirm:true,app_id:app.id,adapter:replacement,endpoint}]]);
+    for(const id of ['traffic-mode-description','applications-list']){
+      assert.match(get(id).textContent,/utun7/);
+      assert.doesNotMatch(get(id).textContent,/SOCKS|VLESS/);
+    }
+    get('secondary-edit').click();
+    assert.equal(adapter.value,replacement.id);
+    get('secondary-app-tab').click();
+    assert.equal(adapter.disabled,true);
+    assert.equal(get('secondary-port').disabled,false);
+    get('secondary-cancel').click();
+    state.secondary_adapters=[];
+    state.secondary_unavailable=true;
+    await refresh();
+    assert.equal(get('secondary-warning').hidden,false);
+    assert.match(get('secondary-warning').textContent,/адаптер/);
+    get('secondary-edit').click();
+    assert.equal(adapter.value,'');
+    assert.equal(save.disabled,true);
+    get('secondary-cancel').click();
+    const power=get('vpn-toggle').onclick();
+    assert.match(get('confirm-description').textContent,/другой клиент/i);
+    get('confirm').close('cancel');
+    await power;
+    Object.assign(state,{vpn_enabled:false,status:'disabled'});
+    await refresh();
+    assert.doesNotMatch(get('vpn-mode-description').textContent,/Все соединения идут напрямую/);
+    assert.match(get('address-route-tag').textContent,/ОС/);
+  } finally {w.close()}
+}
+
 async function testDualVPN() {
   const dom=load('client',['traffic.js','activity.js','app.js']), w=dom.window, d=w.document;
   const get=id=>d.getElementById(id);
@@ -95,6 +176,9 @@ async function testDualVPN() {
     const chooseLink=()=>get('secondary-link-tab').click();
     const apps=get('secondary-app'), port=get('secondary-port'), endpoint=get('secondary-endpoint');
     assert.equal(get('secondary-app-tab').getAttribute('aria-pressed'),'true');
+    assert.equal(get('secondary-adapter-tab').hidden,true);
+    assert.equal(get('secondary-android').hidden,false);
+    assert.match(get('secondary-android').textContent,/Android.*отключ/);
     assert.equal(field.disabled,true);
     assert.ok(apps.options[1].textContent.includes(app.name)&&apps.options[1].textContent.includes(app.path));
     assert.deepEqual([...apps.options].map(o=>o.value),['',app.id],'trusted app can be selected as proxy');
@@ -300,6 +384,7 @@ async function testQueuedConfirmation(w, confirm) {
 }
 
 (async () => {
+  await testDualAdapter();
   await testDualVPN();
   await testLimitedStatus();
   await testApplicationPicker();

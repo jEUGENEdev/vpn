@@ -10,7 +10,7 @@ import (
 	"github.com/jEUGENEdev/vpn/internal/transport"
 )
 
-// A local proxy is also a client of this TUN. Only its OS-verified executable
+// A second VPN process is also a client of this TUN. Only its OS-verified executable
 // may reach the pinned gateway. Never exempt a whole process or destination.
 func (c *Client) companionAllowedLocked(p *transport.Companion) bool {
 	if p == nil || !p.Valid() {
@@ -23,7 +23,7 @@ func (c *Client) companionAllowedLocked(p *transport.Companion) bool {
 
 func (c *Client) secondaryAvailableLocked() bool {
 	if p := c.config.External; p != nil {
-		return c.config.Secondary == "" && c.companionAllowedLocked(p)
+		return c.config.Secondary == "" && c.companionAllowedLocked(p) && c.adapterAvailableLocked(p.Adapter)
 	}
 	return c.secondary != nil
 }

@@ -26,7 +26,10 @@ func (c *Client) routeFlowLocked(key flowKey) policy.Route {
 	}
 	gateway := key.Target == p.Endpoint.Addr().String() && key.Port == p.Endpoint.Port()
 	if key.AppID == p.AppID {
-		if gateway && !c.powerPending && c.networkErrorLocked() == "" && c.secondaryAvailableLocked() &&
+		// The selected VPN may need to reach its server before creating a
+		// TUN. Only the exact gateway can bootstrap without a live adapter.
+		if gateway && !c.powerPending && c.networkErrorLocked() == "" && c.config.Secondary == "" &&
+			c.companionAllowedLocked(p) && (p.Adapter == nil || c.adapterSource != nil) &&
 			(key.Network == "tcp" || key.Network == "udp") {
 			return policy.CompanionGateway
 		}

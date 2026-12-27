@@ -78,6 +78,11 @@ func Description(action string, raw json.RawMessage, server string, application 
 			if application != nil {
 				name = application(p.AppID)
 			}
+			if a := p.Adapter; a != nil {
+				lines = append(lines, "Включить режим «Два VPN». Остальные подключения всех приложений и их DNS пойдут через адаптер "+clean(a.Name)+".",
+					"ID адаптера "+a.ID, clean(name), "ID приложения "+p.AppID, "Разрешить этому клиенту прямое соединение только с "+p.Endpoint.String()+".")
+				break
+			}
 			lines = append(lines, "Включить режим «Два VPN» и передавать остальные подключения всех приложений в локальный SOCKS5 выбранного клиента.", clean(name), "ID "+p.AppID, fmt.Sprintf("Прокси 127.0.0.1:%d. Разрешить этому клиенту прямое соединение только с %s.", p.Port, p.Endpoint))
 			break
 		}

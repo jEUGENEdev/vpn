@@ -86,7 +86,11 @@ function isSecondaryClient(id) {
   return state.traffic_mode==='dual' && !!id && state.secondary_external?.app_id===id;
 }
 function dualApplicationNote(decision,id) {
-  if(isSecondaryClient(id))return decision==='trusted'?'Отключите доверие всему трафику клиента SOCKS5':'Клиент SOCKS5 · прямой доступ только к серверу второго VPN';
+  if(isSecondaryClient(id)){
+    const adapter=state.secondary_external.adapter;
+    return decision==='trusted'?'Снимите полное доверие с клиента второго VPN':
+      (adapter?'Второй VPN · '+adapter.name:'Клиент SOCKS5')+' · прямой доступ только к серверу второго VPN';
+  }
   if(decision==='trusted')return state.app_tunnel?'Весь трафик через «Сеть»':'Ждём «Сеть» · второй VPN не используется';
   if(decision==='addresses')return 'Разрешённые адреса через «Сеть», остальные через второй VPN';
   return 'Защищённые адреса заблокированы, остальные через второй VPN';
@@ -290,5 +294,6 @@ function powerRouteNote(noun) {
   if(state.status==='system_blocked')return 'Android блокирует интернет · '+noun+' сохранено';
   if(state.partial_outage)return 'Ошибка части соединений · только VPN; '+noun+' сохранено';
   if(state.protection_blocked)return 'Ожидаем VPN · прямое подключение запрещено';
+  if(state.vpn_enabled===false&&state.status==='disabled'&&state.secondary_external?.adapter)return '«Сеть» выключена · '+noun.toLowerCase()+' сохранено';
   return state.vpn_enabled===false&&state.status==='disabled'?'VPN выключен · напрямую; '+noun.toLowerCase()+' сохранено':'';
 }
