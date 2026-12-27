@@ -76,7 +76,7 @@
 <option value="dual">Два VPN</option>
 </select>
 <p id="traffic-mode-description" class="small">В выборочном режиме каждому приложению нужно разрешение на VPN.</p>
-<p id="secondary-warning" role="alert" hidden>Не удалось запустить второй VPN. Его трафик заблокирован. Замените профиль, проверьте настройки клиента или выберите другой режим.</p>
+<p id="secondary-warning" role="alert" hidden></p>
 <div id="secondary-actions" class="row-actions" hidden>
 <button id="secondary-edit" type="button" class="secondary">Настроить второй VPN</button>
 <button id="secondary-remove" type="button" class="secondary danger" disabled>Удалить второй VPN</button>
@@ -318,27 +318,37 @@
 <dialog id="secondary-dialog" aria-labelledby="secondary-title" aria-describedby="secondary-scope">
 <form id="secondary-form" autocomplete="off" method="dialog">
 <h2 id="secondary-title">Добавить второй VPN</h2>
+<p id="secondary-android" class="small" hidden>Android отключает предыдущий системный VPN при запуске нового в том же профиле. Для совместной работы оставьте «Сеть» системным VPN, а в другом приложении включите локальный SOCKS5.</p>
 <div class="auth-tabs" role="group" aria-label="Способ подключения второго VPN">
-<button type="button" class="selected" id="secondary-app-tab" aria-pressed="true" aria-controls="secondary-external">Другой клиент</button>
-<button type="button" id="secondary-link-tab" aria-pressed="false" aria-controls="secondary-import">Ссылка VLESS</button>
+<button type="button" id="secondary-adapter-tab" aria-pressed="false" aria-controls="secondary-external secondary-tunnel" hidden>Подключённый VPN</button>
+<button type="button" class="selected" id="secondary-app-tab" aria-pressed="true" aria-controls="secondary-external secondary-proxy">SOCKS5</button>
+<button type="button" id="secondary-link-tab" aria-pressed="false" aria-controls="secondary-import">Дополнительно</button>
 </div>
 <div id="secondary-external">
+<div id="secondary-tunnel" hidden>
+<p class="small">Подключите VPN в другом приложении и оставьте его включённым. Выберите его виртуальный адаптер. Клиенты с привязкой к Wi-Fi или Ethernet несовместимы с этим режимом.</p>
+<label for="secondary-adapter">Адаптер второго VPN</label>
+<select id="secondary-adapter" required disabled aria-describedby="secondary-adapter-note"></select>
+<p id="secondary-adapter-note" class="small" role="status"></p>
+</div>
+<div id="secondary-proxy">
 <p class="small">В другом клиенте выключите TUN и прямой резерв. Подключайтесь к серверу по IP. Включите SOCKS5 без пароля только на 127.0.0.1. Другие приложения на устройстве тоже смогут использовать этот порт.</p>
-<label for="secondary-app">Приложение, которое подключается к серверу</label>
-<select id="secondary-app" required aria-describedby="secondary-app-help"></select>
-<p id="secondary-app-path" class="application-path" hidden></p>
-<p id="secondary-app-help" class="small">Выберите процесс SOCKS5. Клиенты с полным доверием скрыты. Если нужного клиента нет, добавьте его в разделе «Приложения».</p>
-<p class="small" id="secondary-empty" hidden>Откройте «Приложения» и добавьте клиент или снимите полное доверие к нему.</p>
 <label for="secondary-port">Порт SOCKS5 на 127.0.0.1</label>
 <input id="secondary-port" type="number" inputmode="numeric" min="1" max="65535" step="1" required placeholder="1080">
-<label for="secondary-endpoint">Публичный IP и порт VPN-сервера</label>
+</div>
+<label for="secondary-app">Процесс, который подключается к VPN-серверу</label>
+<select id="secondary-app" required aria-describedby="secondary-app-help"></select>
+<p id="secondary-app-path" class="application-path" hidden></p>
+<p id="secondary-app-help" class="small">Клиенты с полным доверием скрыты. Если нужного процесса нет, добавьте его в разделе «Приложения».</p>
+<p class="small" id="secondary-empty" hidden>Откройте «Приложения» и добавьте клиент или снимите полное доверие к нему.</p>
+<label for="secondary-endpoint">Публичный IP и порт сервера второго VPN</label>
 <input id="secondary-endpoint" type="text" required maxlength="64" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="IP:порт или [IPv6]:порт" aria-describedby="secondary-exception">
 <p class="small" id="secondary-exception">Только выбранный клиент сможет напрямую подключаться к этому серверу. Его IP не должен входить в разрешённые адреса «Сети».</p>
 </div>
 <div id="secondary-import" hidden>
 <label for="secondary-uri">Ссылка VLESS от второго провайдера</label>
 <input id="secondary-uri" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required placeholder="vless://…" aria-describedby="secondary-help">
-<p class="small" id="secondary-help">Нужна ссылка VLESS + REALITY с XHTTP или TCP и публичным IP сервера. Ссылка хранится только на этом устройстве. Второе приложение запускать не нужно.</p>
+<p class="small" id="secondary-help">Импорт профиля нужен только для подключения без второго приложения. Поддерживаются VLESS + REALITY с XHTTP или TCP и публичным IP сервера. Ссылка хранится на этом устройстве.</p>
 </div>
 <p id="secondary-scope"></p>
 <div class="dialog-actions">

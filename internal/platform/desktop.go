@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/jEUGENEdev/vpn/internal/client"
@@ -58,10 +59,15 @@ func Start(ctx context.Context, dir string) (*Desktop, error) {
 		network.Close()
 		return nil, e
 	}
+	var selected atomic.Pointer[transport.VPNAdapter]
 	dialer := &transport.Dialer{Control: control.BindToInterfaceFunc(finder, func(network, address string) (string, int, error) {
 		i := monitor.DefaultInterface()
 		if i == nil {
 			return "", 0, errors.New("нет сетевого подключения")
+		}
+		// A second tunnel cannot carry the physical connections of either VPN.
+		if a := selected.Load(); a != nil && a.Name == i.Name {
+			return "", 0, errors.New("недоступен основной сетевой интерфейс")
 		}
 		return i.Name, i.Index, nil
 	})}
@@ -111,6 +117,13 @@ func Start(ctx context.Context, dir string) (*Desktop, error) {
 	if e = DropPrivileges(dir); e != nil {
 		d.Close()
 		return nil, e
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		var own string
+		if d.Tunnel != nil {
+			own, _ = d.Tunnel.Name()
+		}
+		c.SetVPNAdapters(systemVPNAdapters{own: own, selected: &selected})
 	}
 	if supervised && d.dns != nil {
 		d.supervise(ctx, ownerDone)

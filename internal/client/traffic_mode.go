@@ -58,6 +58,7 @@ func (cfg Config) openSecondary() (*transport.Runtime, error) {
 }
 
 func (c *Client) replaceSecondaryLocked(next *transport.Runtime) {
+	c.selectAdapterLocked()
 	if c.secondary != nil {
 		c.secondary.Close()
 	}
@@ -121,6 +122,9 @@ func (c *Client) setTrafficMode(mode string, imported transport.SecondaryURI, ex
 	}
 	c.change.Lock()
 	defer c.change.Unlock()
+	if mode == TrafficDual {
+		c.refreshVPNAdapters()
+	}
 	c.mu.Lock()
 	prepared := false
 	defer func() {
@@ -145,6 +149,9 @@ func (c *Client) setTrafficMode(mode string, imported transport.SecondaryURI, ex
 	}
 	if mode == TrafficDual && next.External != nil && !c.companionAllowedLocked(next.External) {
 		return errors.New("выберите установленное приложение без полного доверия и сервер вне защищённых адресов «Сети»")
+	}
+	if mode == TrafficDual && next.External != nil && !c.adapterAvailableLocked(next.External.Adapter) {
+		return errors.New("адаптер второго VPN недоступен. Подключите другой клиент и заново выберите его адаптер")
 	}
 	candidate, err := next.openSecondary()
 	if err != nil {

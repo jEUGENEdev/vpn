@@ -143,3 +143,30 @@ func TestCompanionConfirmationShowsBothEndpointsAndSelectedExecutable(t *testing
 		t.Fatal("missing confirmation target", err)
 	}
 }
+
+func TestVPNAdapterConfirmation(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	adapter := map[string]any{"name": "utun7", "id": strings.Repeat("b", 64)}
+	fields := map[string]any{"confirm": true, "app_id": id, "adapter": adapter, "endpoint": "1.1.1.1:443"}
+	describe := func() (string, error) {
+		raw, _ := json.Marshal(fields)
+		return Description("secondary-vpn", raw, "https://vpn.example", func(string) string { return "/fixture/backend" })
+	}
+	s, err := describe()
+	if err != nil || !strings.Contains(s, "utun7") || !strings.Contains(s, "1.1.1.1:443") || !strings.Contains(s, "/fixture/backend") || !strings.Contains(s, id) || strings.Contains(s, "SOCKS5") {
+		t.Fatal("expected approval of a running VPN adapter without a proxy or imported profile", err)
+	}
+	for key, extra := range map[string]any{"port": 1080, "uri": "vless://invalid", "other": true} {
+		fields[key] = extra
+		if _, err := describe(); err == nil {
+			t.Fatal("accepted ambiguous second VPN", key)
+		}
+		delete(fields, key)
+	}
+	for _, name := range []string{"", "utun7\nother", "utun\u202e7", " utun7"} {
+		adapter["name"] = name
+		if _, err := describe(); err == nil {
+			t.Fatal("accepted ambiguous adapter name", name)
+		}
+	}
+}

@@ -56,7 +56,7 @@ class MainActivity : Activity() {
         // Activity creation/recreation must not take over a different VPN.
         // Only the launcher button and an explicit WebView ON request prepare it.
     }
-    private fun showLauncher(message: String = "Android поддерживает один активный VPN в пользовательском профиле. Для переключения на «Сеть» подтвердите подключение. При сбое защищённые соединения не переходят напрямую; защита при остановке процесса зависит от системной блокировки без VPN.") {
+    private fun showLauncher(message: String = "При включении «Сети» Android отключит другой системный VPN в этом профиле. Для совместной работы включите в другом приложении локальный SOCKS5 без TUN и выберите «Два VPN» в «Сети». Защита при остановке приложения зависит от системной блокировки соединений без VPN.") {
         loaded = ""
         disposeWeb()
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(32), dp(24), dp(24)) }
@@ -77,7 +77,7 @@ class MainActivity : Activity() {
         else if (url.isEmpty() && loaded.isNotEmpty()) {
             // onRevoke stops the local HTTP server. Keeping its old WebView
             // strands a resumed Activity on an unreachable power button.
-            showLauncher("Служба «Сети» остановлена. Возможно, Android переключился на другой VPN. Нажмите «Открыть VPN», чтобы снова подтвердить подключение. Удалять профиль не нужно.")
+            showLauncher("Служба «Сети» остановлена. Возможно, Android переключился на другой VPN. При повторном включении «Сети» Android отключит другой системный VPN. Для совместной работы используйте во втором приложении локальный SOCKS5 без TUN. Удалять профиль не нужно.")
         }
     }
     override fun onStart() {

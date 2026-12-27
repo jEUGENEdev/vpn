@@ -84,6 +84,9 @@ type Client struct {
 	appScope     bool
 	dnsSlots     chan struct{}
 
+	adapterSource   VPNAdapters
+	adapterSlots    chan struct{}
+	adapters        []transport.VPNAdapter
 	catalogueError  string
 	noticeVersion   int64
 	noticeFloor     int64
@@ -527,6 +530,9 @@ func (c *Client) sync(ctx context.Context, background bool) error {
 }
 
 func (c *Client) syncLocked(ctx context.Context, background bool) error {
+	if background {
+		c.refreshVPNAdapters()
+	}
 	c.pruneDiagnostics(time.Now())
 	c.mu.RLock()
 	retry := background && c.power != nil && !c.appScope && !c.config.Disabled && !c.powerPending && c.networkErrorLocked() != ""
@@ -715,7 +721,7 @@ func (c *Client) captureStatus() *statusSnapshot {
 	attribution := c.ownerLookup != nil && !stopped(c.ownerStopped)
 	dns := c.tunnel && !c.config.Disabled && !stopped(c.dnsStopped)
 	powerError := c.networkErrorLocked()
-	return c.statusSnapshotLocked(time.Now(), map[string]any{
+	snapshot := c.statusSnapshotLocked(time.Now(), map[string]any{
 		"catalogue_error":       c.catalogueError,
 		"dns_pool":              pool,
 		"secondary_external":    c.config.External,
@@ -751,6 +757,10 @@ func (c *Client) captureStatus() *statusSnapshot {
 		"last_sync":             c.lastSync,
 		"revision":              c.config.Profile.Revision,
 	})
+	if c.adapterSource != nil {
+		snapshot.fields["secondary_adapters"] = slices.Clone(c.adapters)
+	}
+	return snapshot
 }
 func (c *Client) Action(ctx context.Context, path string, data any) (any, error) {
 	if path == "logout" {
@@ -991,14 +1001,20 @@ func (c *Client) dialAtEpoch(ctx context.Context, network, target string, port u
 	case policy.AppVPN:
 		conn, err = c.appVPN.Dial(ctx, network, addr)
 	case policy.Secondary:
-		if external != nil {
+		if external != nil && external.Adapter != nil {
+			conn, err = c.dialVPNAdapter(ctx, external, key, addr, epoch)
+		} else if external != nil {
 			conn, err = c.dialCompanion(ctx, external, network, addr, epoch)
 		} else {
 			conn, err = secondary.Dial(ctx, network, addr)
 		}
 	case policy.CompanionGateway:
 		// Literal, validated IP and port only. Never resolve a supplied name.
-		conn, err = c.Direct.DialContext(ctx, network, external.Endpoint.String())
+		conn, err = c.Direct.DialWhile(ctx, network, external.Endpoint.String(), func() bool {
+			c.mu.RLock()
+			defer c.mu.RUnlock()
+			return !c.closed && epoch == c.routeEpoch && c.config.External == external && c.routeFlowLocked(key) == route
+		})
 	case policy.Direct:
 		conn, err = c.Direct.DialWhile(ctx, network, addr, func() bool {
 			c.mu.RLock()
